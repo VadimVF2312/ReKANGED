@@ -43,6 +43,8 @@ public:
     // count, GetReport writes it to a 16 byte report once the GPU is past those draws; without them it stays pending
     virtual void ClearReport() {}
     virtual void GetReport(uint32_t /*report*/) {}
+    virtual bool HasPendingReports() const { return false; }
+    virtual void PollReports() {}
 
     // the XDK's fences and busy checks against the render thread; a backend that draws at once is never behind
     virtual uint32_t Fence() { return ++fence_; }
@@ -68,5 +70,7 @@ inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
+// F2: save the next frame as one BMP under screenshots beside the executable
+inline std::atomic<bool> g_screenshot{false};
 
 }  // namespace gpu

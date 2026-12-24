@@ -2,6 +2,7 @@
 // takes at call time (state changes, resource headers, indices, rects) and goes on; vertex, texture and surface memory
 // are read when the draw runs, as the console's GPU reads them after the call returns. The XDK's fences, busy checks
 // and locks wait for that.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,7 +10,23 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#if defined(__ANDROID__) || defined(__SWITCH__)
+namespace cpu_affinity {
+void PinRenderThreadFromRuntime();
+}
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE4_1__) || defined(_WIN32))
 #include <smmintrin.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -73,7 +90,7 @@ std::vector<Range> StateRanges() {
     return {
         {At(s, &s.rs), At(s, &s.textures) - At(s, &s.rs)},  // simple goes by SendSimple
         {At(s, &s.index_buffer), At(s, &s.vs) - At(s, &s.index_buffer)},
-        {At(s, &s.vsc), At(s, &s.rt) - At(s, &s.vsc)},
+        {At(s, &s.psc), At(s, &s.rt) - At(s, &s.psc)},
         {At(s, &s.scissor_count), At(s, &s.transforms) - At(s, &s.scissor_count)},
         {At(s, &s.transforms[2]), 2 * sizeof(s.transforms[0])},
         {At(s, &s.transforms[16]), 4 * sizeof(s.transforms[0])},
@@ -84,13 +101,28 @@ std::vector<Range> StateRanges() {
 
 // equal bytes, 16 at a time: most of the state is compared on every draw
 bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
     size_t i = 0;
     __m128i diff = _mm_setzero_si128();
     for (; i + 16 <= n; i += 16)
         diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
                                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
+#if defined(__SSE4_1__) || defined(_WIN32)
     if (!_mm_testz_si128(diff, diff)) return false;
+#else
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_setzero_si128())) != 0xFFFF) return false;
+#endif
     return i == n || !std::memcmp(a + i, b + i, n - i);
+#elif defined(__aarch64__)
+    size_t i = 0;
+    uint8x16_t diff = vdupq_n_u8(0);
+    for (; i + 16 <= n; i += 16)
+        diff = vorrq_u8(diff, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    if (vmaxvq_u32(vreinterpretq_u32_u8(diff)) != 0) return false;
+    return i == n || !std::memcmp(a + i, b + i, n - i);
+#else
+    return std::memcmp(a, b, n) == 0;
+#endif
 }
 
 using Clock = std::chrono::steady_clock;
@@ -335,12 +367,26 @@ private:
         }
     }
 
+    void SendVsc(const State& s) {
+        static_assert(sizeof(State::vsc) == 48 * kVscPiece * sizeof(s.vsc[0]));
+        if (!g_vsc_tracked) {
+            DeltaRange({At(s, &s.vsc), sizeof(s.vsc)}, reinterpret_cast<const uint8_t*>(&s));
+            return;
+        }
+        for (uint64_t bits = g_vsc_dirty; bits; bits &= bits - 1) {
+            size_t first = size_t(std::countr_zero(bits)) * kVscPiece;
+            Delta(&sent_.vsc[first], &s.vsc[first], kVscPiece * sizeof(s.vsc[0]));
+        }
+        g_vsc_dirty = 0;
+    }
+
     // what changed since the last command, in 64 byte pieces
     void SendState(const State& s) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
         SendSimple(s);
+        SendVsc(s);
         for (const Range& r : ranges_) DeltaRange(r, now);
         std::array<uint32_t, 4> textures;
         for (size_t i = 0; i < 4; i++) textures[i] = Header(s.textures[i]);
@@ -412,15 +458,33 @@ private:
     }
 
     void Run() {
+#ifdef _WIN32
         using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
         if (auto set = reinterpret_cast<SetDescription>(
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
+#else
+        pthread_setname_np(pthread_self(), "render");
+#if defined(__ANDROID__) || defined(__SWITCH__)
+        cpu_affinity::PinRenderThreadFromRuntime();
+#endif
+#endif
         for (;;) {
             Batch* b;
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                while (!stop_ && queue_.empty()) {
+                    if (inner_->HasPendingReports()) {
+                        cv_.wait_for(lock, std::chrono::milliseconds(1), [&] { return stop_ || !queue_.empty(); });
+                        if (queue_.empty() && !stop_) {
+                            lock.unlock();
+                            inner_->PollReports();
+                            lock.lock();
+                        }
+                    } else {
+                        cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                    }
+                }
                 if (queue_.empty()) break;
                 b = queue_.front();
                 queue_.pop_front();

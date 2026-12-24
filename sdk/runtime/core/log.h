@@ -13,10 +13,13 @@ enum class Level { Debug, Info, Warn, Error, Report };
 void Init(const std::string& dir, const std::string& prefix, bool append = false);
 void Write(Level lv, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void Flush();
+// Flush for a crash path: gives up instead of waiting for a log write that may hold the lock.
+void TryFlush();
 const std::string& Path();
 
+// a debug build writes every line; a release build writes Report and Error only unless XBE_VERBOSE is set
 #ifdef NDEBUG
-inline constexpr bool kVerbose = false;
+extern bool kVerbose;
 #else
 inline constexpr bool kVerbose = true;
 #endif

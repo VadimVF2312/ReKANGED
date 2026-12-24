@@ -292,7 +292,9 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
         }
         case ZYDIS_MNEMONIC_RET: {
             uint32_t n = in.operand_count_visible && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? uint32_t(ops[0].imm.value.u) : 0;
-            Line(Fmt("\tctx.esp += %u; return;", 4 + n));
+            // a stack switch carries the guest fiber and its host call stack; a plain ret leaves it
+            if (pivot_ret_) Line(Fmt("\tx86_pivot_ret(ctx, base, %u); return;", n));
+            else Line(Fmt("\tctx.esp += %u; return;", 4 + n));
             pending_.valid = false;
             return;
         }

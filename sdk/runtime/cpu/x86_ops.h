@@ -7,11 +7,15 @@
 
 #include "x86_context.h"
 
-typedef uint16_t __attribute__((aligned(1), may_alias)) x86_u16u;
-typedef uint32_t __attribute__((aligned(1), may_alias)) x86_u32u;
-typedef uint64_t __attribute__((aligned(1), may_alias)) x86_u64u;
-typedef float __attribute__((aligned(1), may_alias)) x86_f32u;
-typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
+// The guest's unaligned scalar accesses. AArch64 permits unaligned loads and stores for these types, and the runtime
+// is built with -fno-strict-aliasing, so may_alias alone carries the meaning. The older aligned(1) attribute made GCC
+// 16.1.0 fail in aarch64_function_arg_alignment (a gcc_assert on TYPE_USER_ALIGN) whenever such a value was passed to
+// a call, which happens all over the generated code.
+typedef uint16_t __attribute__((may_alias)) x86_u16u;
+typedef uint32_t __attribute__((may_alias)) x86_u32u;
+typedef uint64_t __attribute__((may_alias)) x86_u64u;
+typedef float __attribute__((may_alias)) x86_f32u;
+typedef double __attribute__((may_alias)) x86_f64u;
 
 #define X86_MEM8(a) (*(uint8_t*)(base + (uint32_t)(a)))
 #define X86_MEM16(a) (*(x86_u16u*)(base + (uint32_t)(a)))
@@ -21,22 +25,38 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 #define X86_MEMF64(a) (*(x86_f64u*)(base + (uint32_t)(a)))
 #define X86_PTR(T, a) ((T*)(base + (uint32_t)(a)))
 
-// The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
-// exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
-#ifdef X86_GAME_CODE
+// The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp) on Windows,
+// or into an ELF shared library (libScarface.so) on Android/Linux. Strong definitions on the host interpose weak
+// symbols in the generated library; a function with no override links to its recompiled body.
+#if defined(X86_GAME_CODE) && defined(_WIN32)
 #define X86_HOST_API __declspec(dllimport)
 #define X86_HOST_EXPORT
 #define X86_WEAK_FUNC(name, impl) __pragma(comment(linker, "/alternatename:" #name "=" #impl))
 // the DLL links without a C runtime: the two symbols clang expects from one
 extern "C" __attribute__((used)) inline int _fltused = 0;
 #pragma comment(linker, "/alternatename:??_7type_info@@6B@=_fltused")  // catch clauses only compare type names
-#else
+#elif defined(_WIN32)
 #define X86_HOST_API __declspec(dllexport)
 #define X86_HOST_EXPORT __declspec(dllexport)
+#define X86_WEAK_FUNC(name, impl)
+#elif defined(X86_GAME_CODE)
+#define X86_HOST_API __attribute__((visibility("default")))
+#define X86_HOST_EXPORT __attribute__((visibility("default")))
+#define X86_WEAK_FUNC(name, impl) \
+    extern "C" __attribute__((weak, visibility("default"), alias(#impl))) void name(X86Context& __restrict ctx, uint8_t* base);
+#else
+#define X86_HOST_API __attribute__((visibility("default")))
+#define X86_HOST_EXPORT __attribute__((visibility("default")))
+#define X86_WEAK_FUNC(name, impl) \
+    extern "C" __attribute__((weak, noinline, visibility("default"))) void name(X86Context& __restrict ctx, uint8_t* base) { impl(ctx, base); }
 #endif
 
 #define X86_FUNC(name) extern "C" X86_HOST_EXPORT void name(X86Context& __restrict ctx, uint8_t* base)
+#ifdef _WIN32
 #define X86_EXTERN_FUNC(name) extern "C" void name(X86Context& __restrict ctx, uint8_t* base)
+#else
+#define X86_EXTERN_FUNC(name) extern "C" X86_HOST_API void name(X86Context& __restrict ctx, uint8_t* base)
+#endif
 // [xbe] trace: logs the caller and arguments on entry, eax on return
 #define X86_TRACED_FUNC(name, impl, va)                                       \
     extern "C" void name##_traced(X86Context& __restrict ctx, uint8_t* base) { \
@@ -63,11 +83,18 @@ extern "C" __attribute__((used)) inline int _fltused = 0;
 // runtime services, implemented in cpu/dispatch.cpp
 X86_HOST_API void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target);
 // a jump to a C++ catch continuation unwinds the host stack to the frame that resumes there (esp as the CRT set it)
+#ifdef _WIN32
 struct X86Resume {
+#else
+struct X86_HOST_EXPORT X86Resume {
+#endif
     uint32_t target, esp;
 };
 X86_HOST_API void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r);
 X86_HOST_API void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal);
+// a cooperative guest stack switch: the recompiler replaces the switch function's ret with this, so the
+// guest fiber's host call stack is preserved when another fiber runs
+X86_HOST_API void x86_pivot_ret(X86Context& ctx, uint8_t* base, int n);
 [[noreturn]] X86_HOST_API void x86_trap(X86Context& ctx, uint32_t va, const char* what);
 X86_HOST_API void x86_priv(X86Context& ctx, uint32_t va, const char* what);
 // ret 0 on entry, returns the return address
@@ -243,11 +270,39 @@ inline void x86_rep_movs(X86Context& ctx, uint8_t* base, uint32_t w) {
 inline void x86_rep_stos(X86Context& ctx, uint8_t* base, uint32_t w) {
     uint32_t n = ctx.ecx;
     if (!n) return;
-    if (!ctx.df && w == 1) {
-        std::memset(base + ctx.edi, uint8_t(ctx.eax), n);
-        ctx.edi += n;
-        ctx.ecx = 0;
-        return;
+    if (!ctx.df) {
+        if (w == 1) {
+            std::memset(base + ctx.edi, uint8_t(ctx.eax), n);
+            ctx.edi += n;
+            ctx.ecx = 0;
+            return;
+        }
+        if (w == 4) {
+            const uint32_t v = ctx.eax;
+            const uint32_t bytes = n * 4u;
+            if (v == 0 || ((v & 0xFFu) * 0x01010101u == v)) {
+                std::memset(base + ctx.edi, int(v & 0xFFu), bytes);
+            } else {
+                x86_u32u* dst = reinterpret_cast<x86_u32u*>(base + ctx.edi);
+                for (uint32_t i = 0; i < n; ++i) dst[i] = v;
+            }
+            ctx.edi += bytes;
+            ctx.ecx = 0;
+            return;
+        }
+        if (w == 2) {
+            const uint16_t v = uint16_t(ctx.eax);
+            const uint32_t bytes = n * 2u;
+            if (v == 0 || ((v & 0xFFu) * 0x0101u == v)) {
+                std::memset(base + ctx.edi, int(v & 0xFFu), bytes);
+            } else {
+                x86_u16u* dst = reinterpret_cast<x86_u16u*>(base + ctx.edi);
+                for (uint32_t i = 0; i < n; ++i) dst[i] = v;
+            }
+            ctx.edi += bytes;
+            ctx.ecx = 0;
+            return;
+        }
     }
     int32_t d = ctx.df ? -int32_t(w) : int32_t(w);
     uint32_t v = ctx.eax;

@@ -155,6 +155,13 @@ struct Thread : Object {
     uint32_t exit_code = 0;
     int priority = 0;
     std::atomic<int> suspend{0};
+    // diagnostics: the last kernel export this thread called and what it is blocked on now
+    std::atomic<uint32_t> hle_ordinal{0xFFFFFFFFu};
+    std::atomic<uint32_t> hle_return{0};
+    std::atomic<const char*> hle_name{nullptr};
+    std::atomic<uint32_t> wait_type{0xFFFFFFFFu};  // ObjType, 0xFE sleeping, 0xFF running
+    std::atomic<uint32_t> wait_guest{0};
+    std::atomic<uint32_t> wait_return{0};
     std::mutex apc_lock;
     std::deque<std::array<uint32_t, 4>> apcs;  // routine, arg1, arg2, arg3
     std::condition_variable resume_cv;
@@ -165,6 +172,7 @@ using ThreadRef = std::shared_ptr<Thread>;
 
 Thread* Current();
 ThreadRef CurrentRef();
+void DumpThreads();  // one line per guest thread: last export and the object it waits on
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn);
 void RunDpcs(X86Context& ctx);
 void InitKernelData();

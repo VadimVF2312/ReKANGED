@@ -8,8 +8,18 @@
 
 #include "core/log.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__SWITCH__)
+#include "switch_platform.h"
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#ifdef __ANDROID__
+#include <android/sharedmem.h>
+#endif
+#endif
 
 namespace mem {
 
@@ -26,6 +36,7 @@ static bool InPhysical(uint32_t va) {
 
 bool Init() {
     const uint64_t size = 1ull << 32;
+#ifdef _WIN32
     HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kPhysicalSize, nullptr);
     // a fixed base keeps crash dumps comparable between runs
     for (uint64_t hint : {0x100000000ull, 0x200000000ull, 0x300000000ull, 0ull}) {
@@ -49,6 +60,41 @@ bool Init() {
         UnmapViewOfFile(b + kContiguousBase);
         UnmapViewOfFile(b + kWriteCombineBase);
     }
+#elif defined(__SWITCH__)
+    g_base = port::ReserveGuest();
+    if (g_base && !port::MapPhysical(kContiguousBase, kWriteCombineBase, kPhysicalSize)) g_base = nullptr;
+#else
+    void* p = mmap(reinterpret_cast<void*>(0x100000000ull), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+    int fd = -1;
+    if (g_base) {
+#ifdef __ANDROID__
+        fd = ASharedMemory_create("xbox_ram", kPhysicalSize);
+        if (fd < 0) {
+            fd = memfd_create("ram", 0);
+            if (fd >= 0 && ftruncate(fd, kPhysicalSize) != 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+#else
+        fd = memfd_create("ram", 0);
+        if (fd >= 0 && ftruncate(fd, kPhysicalSize) != 0) {
+            close(fd);
+            fd = -1;
+        }
+#endif
+    }
+    if (fd < 0 ||
+        mmap(g_base + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(g_base + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
+        if (g_base) {
+            munmap(g_base, size);
+            g_base = nullptr;
+        }
+    }
+    if (fd >= 0) close(fd);
+#endif
     if (!g_base) {
         LOGE("memory: could not reserve the 4 GB guest space");
         return false;
@@ -65,10 +111,28 @@ bool Commit(uint32_t va, uint32_t size) {
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+#ifdef _WIN32
     if (!VirtualAlloc(g_base + first, size_t(end - first), MEM_COMMIT, PAGE_READWRITE)) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
     }
+#elif defined(__SWITCH__)
+    if (!port::CommitGuest(first, uint32_t(end - first))) {
+        LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
+        return false;
+    }
+#else
+    static const uint64_t host_page = [] {
+        long p = sysconf(_SC_PAGESIZE);
+        return p > 0 ? uint64_t(p) : uint64_t(kPage);
+    }();
+    uint64_t hfirst = uint64_t(first) & ~(host_page - 1);
+    uint64_t hend = (end + host_page - 1) & ~(host_page - 1);
+    if (mprotect(g_base + hfirst, size_t(hend - hfirst), PROT_READ | PROT_WRITE)) {
+        LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
+        return false;
+    }
+#endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 1;
     return true;
 }
@@ -78,8 +142,32 @@ void Decommit(uint32_t va, uint32_t size) {
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
+#ifdef _WIN32
+    VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
+#elif defined(__SWITCH__)
+    port::DecommitGuest(first, uint32_t(end - first));
+#else
+    static const uint64_t host_page = [] {
+        long p = sysconf(_SC_PAGESIZE);
+        return p > 0 ? uint64_t(p) : uint64_t(kPage);
+    }();
+    uint64_t hfirst = uint64_t(first) & ~(host_page - 1);
+    uint64_t hend = (end + host_page - 1) & ~(host_page - 1);
+    for (uint64_t hp = hfirst; hp < hend; hp += host_page) {
+        bool any_committed = false;
+        for (uint64_t sp = hp; sp < hp + host_page && sp < (1ull << 32); sp += kPage) {
+            if (g_committed[size_t(sp >> 12)]) {
+                any_committed = true;
+                break;
+            }
+        }
+        if (!any_committed) {
+            madvise(g_base + hp, size_t(host_page), MADV_DONTNEED);
+            mprotect(g_base + hp, size_t(host_page), PROT_NONE);
+        }
+    }
+#endif
 }
 
 bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }

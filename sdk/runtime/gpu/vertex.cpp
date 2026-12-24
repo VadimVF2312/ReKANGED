@@ -3,7 +3,15 @@
 #include <algorithm>
 #include <cstring>
 
+#ifdef _WIN32
 #include <dxgiformat.h>
+#else
+#include "gpu/dxgi_compat.h"
+#endif
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "core/log.h"
 #include "kernel/kernel.h"
@@ -75,12 +83,50 @@ void Convert(uint32_t type, const uint8_t* p, float* o) {
     }
 }
 
+// A/B switch: 0 converts every vertex on the CPU, the older path
+#ifndef XBE_RAW_VERTICES
+#define XBE_RAW_VERTICES 1
+#endif
+constexpr bool kRawVertices = XBE_RAW_VERTICES;
+
 // D3DVSDT type as the input assembler reads it: DXGI format, what the vertex shader does after, bytes the format reads
 struct HostElement {
     uint8_t format = 0;
     uint8_t decode = kDecodeNone;
     uint8_t bytes = 0;
 };
+
+// D3D12 wants dword strides and offsets. Vulkan only wants each component aligned to its own size, so there the 14 byte
+// vertices most of the city is made of are read as they are.
+#ifndef XBE_LOOSE_VERTICES
+#if defined(__SWITCH__)
+#define XBE_LOOSE_VERTICES 1
+#else
+#define XBE_LOOSE_VERTICES 0
+#endif
+#endif
+constexpr bool kLooseVertices = XBE_LOOSE_VERTICES;
+
+// bytes of one component of a D3DVSDT type
+uint32_t ComponentBytes(uint32_t type) {
+    switch (type & 15) {
+        case 0: case 4: return 1;
+        case 1: case 5: return 2;
+        default: return 4;
+    }
+}
+
+// a 32 bit type on 16 bit alignment, fetched as halves the vertex shader puts together
+HostElement HalvesFormat(uint32_t type) {
+    constexpr uint8_t kR16G16B16A16Uint = 12, kR16G16Uint = 36;  // DXGI_FORMAT
+    switch (type) {
+        case 0x12: return {kR16G16Uint, kDecodeFloat1U, 4};
+        case 0x22: return {kR16G16B16A16Uint, kDecodeFloat2U, 8};
+        case 0x16: return {kR16G16Uint, kDecodePacked16, 4};
+        default: return {};
+    }
+}
+
 HostElement HostFormat(uint32_t type) {
     switch (type) {
         case 0x12: return {DXGI_FORMAT_R32_FLOAT, kDecodeNone, 4};
@@ -109,47 +155,50 @@ HostElement HostFormat(uint32_t type) {
 // the index list for a primitive the input assembler has no topology for, or for converted vertices
 template <typename F>
 void ListIndices(uint32_t prim, uint32_t count, F local, std::vector<uint32_t>& ix, Topology& topology) {
-    ix.reserve(size_t(count) * 3);
+    ix.resize(size_t(count) * 3 + 3);  // the most any of these makes
+    uint32_t* o = ix.data();
+    auto put = [&](auto... v) { ((*o++ = v), ...); };
     topology = Topology::Triangles;
     switch (prim) {
         case 1:  // points
             topology = Topology::Points;
-            for (uint32_t i = 0; i < count; i++) ix.push_back(local(i));
+            for (uint32_t i = 0; i < count; i++) put(local(i));
             break;
         case 2:  // line list
             topology = Topology::Lines;
-            for (uint32_t i = 0; i + 1 < count; i += 2) ix.insert(ix.end(), {local(i), local(i + 1)});
+            for (uint32_t i = 0; i + 1 < count; i += 2) put(local(i), local(i + 1));
             break;
         case 3:  // line loop
         case 4:  // line strip
             topology = Topology::Lines;
-            for (uint32_t i = 0; i + 1 < count; i++) ix.insert(ix.end(), {local(i), local(i + 1)});
-            if (prim == 3 && count > 2) ix.insert(ix.end(), {local(count - 1), local(0)});
+            for (uint32_t i = 0; i + 1 < count; i++) put(local(i), local(i + 1));
+            if (prim == 3 && count > 2) put(local(count - 1), local(0));
             break;
         case 5:  // triangle list
-            for (uint32_t i = 0; i + 2 < count; i += 3) ix.insert(ix.end(), {local(i), local(i + 1), local(i + 2)});
+            for (uint32_t i = 0; i + 2 < count; i += 3) put(local(i), local(i + 1), local(i + 2));
             break;
         case 6:  // triangle strip
             for (uint32_t i = 0; i + 2 < count; i++) {
-                if (i & 1) ix.insert(ix.end(), {local(i + 1), local(i), local(i + 2)});
-                else ix.insert(ix.end(), {local(i), local(i + 1), local(i + 2)});
+                if (i & 1) put(local(i + 1), local(i), local(i + 2));
+                else put(local(i), local(i + 1), local(i + 2));
             }
             break;
         case 7:   // fan
         case 10:  // polygon
-            for (uint32_t i = 1; i + 1 < count; i++) ix.insert(ix.end(), {local(0), local(i), local(i + 1)});
+            for (uint32_t i = 1; i + 1 < count; i++) put(local(0), local(i), local(i + 1));
             break;
         case 8:  // quad list
             for (uint32_t i = 0; i + 3 < count; i += 4) {
-                ix.insert(ix.end(), {local(i), local(i + 1), local(i + 2), local(i), local(i + 2), local(i + 3)});
+                put(local(i), local(i + 1), local(i + 2), local(i), local(i + 2), local(i + 3));
             }
             break;
         case 9:  // quad strip
             for (uint32_t i = 0; i + 3 < count; i += 2) {
-                ix.insert(ix.end(), {local(i), local(i + 1), local(i + 2), local(i + 1), local(i + 3), local(i + 2)});
+                put(local(i), local(i + 1), local(i + 2), local(i + 1), local(i + 3), local(i + 2));
             }
             break;
     }
+    ix.resize(size_t(o - ix.data()));
 }
 
 uint32_t TypeBytes(uint32_t t) {
@@ -181,6 +230,7 @@ void ResetAssembled(Assembled& out) {
     out.draw_count = 0;
     out.index_count = 0;
     out.base_vertex = 0;
+    out.converted = false;
 }
 
 // the draw as Assemble got it, plus the vertex range it reads
@@ -223,7 +273,20 @@ bool Pretransformed(const State& s) {
 IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {
     uint16_t lo16 = 0xFFFF;
     uint16_t hi16 = 0;
-    for (uint32_t i = 0; i < count; i++) {
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    if (count >= 8) {
+        uint16x8_t lo = vdupq_n_u16(0xFFFF), hi = vdupq_n_u16(0);
+        for (; i + 8 <= count; i += 8) {
+            uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(ip + size_t(i) * 2));
+            lo = vminq_u16(lo, v);
+            hi = vmaxq_u16(hi, v);
+        }
+        lo16 = vminvq_u16(lo);
+        hi16 = vmaxvq_u16(hi);
+    }
+#endif
+    for (; i < count; i++) {
         uint16_t v;
         std::memcpy(&v, ip + i * 2, 2);
         lo16 = std::min(lo16, v);
@@ -262,14 +325,24 @@ uint32_t StrideOf(const State& s, const VertexShader& layout, const VertexShader
 constexpr uint32_t kStrideAlign = 4;            // the input assembler reads strides in dwords
 constexpr uint32_t kElementOffsetEnd = 0x10000;  // the element offset is stored as uint16_t
 
+// how the element at this place in the vertex is read, format 0 when only the CPU can
+HostElement FetchFormat(uint32_t type, uint32_t offset, uint32_t stride) {
+    HostElement he = HostFormat(type);
+    if (!he.format || !stride || offset >= kElementOffsetEnd) return {};
+    if (!kLooseVertices) {
+        bool aligned = stride % kStrideAlign == 0 && offset % std::min<uint32_t>(he.bytes, 4) == 0;
+        return aligned ? he : HostElement{};
+    }
+    uint32_t place = stride | offset;
+    if (place % ComponentBytes(type) == 0) return he;
+    return place % 2 == 0 ? HalvesFormat(type) : HostElement{};
+}
+
 bool RawReadable(const State& s, const Inputs& inputs) {
     for (int k = 0; k < inputs.nregs; k++) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
-        HostElement he = HostFormat(in.type);
         uint32_t stride = StrideOf(s, inputs.layout, in);
-        bool readable = he.format && stride && stride % kStrideAlign == 0 && in.offset < kElementOffsetEnd &&
-                        in.offset % std::min<uint32_t>(he.bytes, 4) == 0;
-        if (!readable) {
+        if (!FetchFormat(in.type, in.offset, stride).format) {
             LOG_FIRST(32, "vertex: converted on the CPU: v%d type %02X offset %u stride %u", inputs.regs[k], in.type,
                       in.offset, stride);
             return false;
@@ -356,7 +429,7 @@ bool AssembleRaw(const State& s, const Inputs& inputs, const DrawRange& d, Assem
         if (slot[in.stream] < 0) {
             slot[in.stream] = AddRawBuffer(s, inputs.layout, in, d, dense, out);
         }
-        HostElement he = HostFormat(in.type);
+        HostElement he = FetchFormat(in.type, in.offset, StrideOf(s, inputs.layout, in));
         out.elements[size_t(reg)] = {he.format, uint8_t(slot[in.stream]), uint16_t(in.offset)};
         out.decode |= uint64_t(he.decode) << (reg * 4);
     }
@@ -374,6 +447,7 @@ constexpr uint64_t kRangedSpanSlack = 64;
 // converted on the CPU: each element to a float4, vertices in range order when the indices are dense
 bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d, Assembled& out) {
     using namespace kernel;
+    out.converted = true;
     int nregs = inputs.nregs;
     std::vector<uint32_t> seq(d.count);
     for (uint32_t i = 0; i < d.count; i++) seq[i] = DrawVertex(s, d, i);
@@ -461,7 +535,7 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
     Inputs inputs = {*layout, regs, nregs};
 
     // the guest's own vertices when the input assembler can read every element of them
-    bool raw = RawReadable(s, inputs);
+    bool raw = kRawVertices && RawReadable(s, inputs);
     if (raw) return AssembleRaw(s, inputs, d, out);
     return AssembleConverted(s, inputs, d, out);
 }

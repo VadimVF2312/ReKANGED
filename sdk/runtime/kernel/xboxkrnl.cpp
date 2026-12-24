@@ -269,11 +269,16 @@ KERNEL_EXPORT(99, KeDelayExecutionThread, 3) {
         std::this_thread::yield();
         return kSuccess;
     }
+    if (t) t->wait_type.store(0xFEu, std::memory_order_relaxed);
     while (now() < deadline) {
         int64_t left = deadline - now();
         std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<int64_t>(left, 2000000)));
-        if (alertable && t && RunApcs(*t)) return kUserApc;
+        if (alertable && t && RunApcs(*t)) {
+            if (t) t->wait_type.store(0xFFFFFFFFu, std::memory_order_relaxed);
+            return kUserApc;
+        }
     }
+    if (t) t->wait_type.store(0xFFFFFFFFu, std::memory_order_relaxed);
     return kSuccess;
 }
 

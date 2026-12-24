@@ -131,6 +131,7 @@ struct VertexShader {
     std::vector<uint32_t> program;  // 4 dwords per instruction
     uint32_t program_type = 0;      // 0x2078 vertex, 0x7378 state, 0x7778 read/write
     uint64_t hash = 0;
+    int8_t reads_viewport_offset = -1;  // the renderer's answer for this program, -1 until it asked
     // stream layout parsed from the declaration: register -> stream, offset, type
     struct Input {
         int stream = -1;

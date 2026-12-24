@@ -1,7 +1,11 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -10,9 +14,19 @@
 
 #include "core/diag.h"
 #include "core/log.h"
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
+#ifdef __SWITCH__
+#include "switch_platform.h"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -24,6 +38,21 @@ std::mutex g_links_lock;
 std::map<std::string, std::string> g_links;    // upper case "\??\D:" -> "\Device\CdRom0"
 std::map<std::string, fs::path> g_devices;     // upper case device -> host directory
 constexpr char kCdRom[] = "\\DEVICE\\CDROM0";
+#ifdef __SWITCH__
+constexpr bool kReadOnlyMedia = true;  // the game's files are opened for reading only: a writer locks out other handles
+#else
+constexpr bool kReadOnlyMedia = false;
+#endif
+bool g_has_extras = true;  // the extras folder is there; looked up once on the Switch, where each stat asks the SD card
+
+// a game file kept in memory (Switch, LoadCityCache): bytes before `loaded` are in
+struct RamFile {
+    std::string host;  // upper case
+    uint8_t* data = nullptr;
+    uint64_t size = 0;
+    std::atomic<uint64_t> loaded{0};
+};
+std::vector<std::unique_ptr<RamFile>> g_ram_files;  // filled before the title starts, then only read
 
 std::string Upper(std::string s) {
     for (char& c : s) c = char(std::toupper(uint8_t(c)));
@@ -51,6 +80,10 @@ fs::path MatchCase(const fs::path& dir, const std::vector<std::string>& parts) {
             continue;
         }
         fs::path direct = cur / part;
+#ifdef __SWITCH__
+        cur = direct;  // Horizon's FAT ignores case, and every stat is a trip to the file system service
+        continue;
+#endif
         std::error_code ec;
         if (fs::exists(direct, ec)) {
             cur = direct;
@@ -82,7 +115,11 @@ struct File : Object {
     std::string xbox;
     FILE* fp = nullptr;
     const Disc::Entry* entry = nullptr;  // on the disc image instead of a host path
+    const RamFile* ram = nullptr;        // its content in memory
+    std::vector<uint8_t> staging;        // Switch: HostTransfer's buffer, used with io held
+    bool media = false;                  // one of the game's own files, opened read only: its size never changes
     bool dir = false;
+    uint64_t size = 0;  // cached at open and refreshed through fstat: newlib's fs::file_size fails on an open file
     uint64_t pos = 0;
     std::vector<fs::directory_entry> entries;
     std::vector<const Disc::Entry*> disc_entries;
@@ -130,6 +167,17 @@ void FillNetworkInfo(uint32_t out, const Disc::Entry& e) {
     FillNetworkInfo(out, MountedDisc()->Time(), e.dir ? 0 : e.size, e.dir);
 }
 
+// an open file already knows its size; never ask the host filesystem again (on the Switch that fails while it is open)
+void FillNetworkInfo(uint32_t out, const File& f) {
+    uint64_t t = 0;
+    if (f.entry) t = MountedDisc()->Time();
+    else {
+        std::error_code ec;
+        t = ToFileTime(fs::last_write_time(f.host, ec));
+    }
+    FillNetworkInfo(out, t, f.dir ? 0 : f.size, f.dir);
+}
+
 bool WildMatch(const std::string& pat, const std::string& s) {
     size_t p = 0, i = 0, star = std::string::npos, mark = 0;
     while (i < s.size()) {
@@ -152,7 +200,71 @@ bool WildMatch(const std::string& pat, const std::string& s) {
 
 // past 2 GB a long offset wraps on Windows
 void Seek(FILE* fp, uint64_t pos) {
+#ifdef _WIN32
     _fseeki64(fp, int64_t(pos), SEEK_SET);
+#else
+    fseeko(fp, off_t(pos), SEEK_SET);
+#endif
+}
+
+int64_t Tell(FILE* fp) {
+#ifdef _WIN32
+    return _ftelli64(fp);
+#else
+    return int64_t(ftell(fp));
+#endif
+}
+
+void SeekEnd(FILE* fp) {
+#ifdef _WIN32
+    _fseeki64(fp, 0, SEEK_END);
+#else
+    fseeko(fp, 0, SEEK_END);
+#endif
+}
+
+// size of an open stdio file without relying on fs::file_size (Switch newlib returns an error for an open file)
+uint64_t OpenFileSize(FILE* fp) {
+    if (!fp) return 0;
+    int64_t cur = Tell(fp);
+    SeekEnd(fp);
+    int64_t end = Tell(fp);
+    Seek(fp, uint64_t(cur > 0 ? cur : 0));
+    return end > 0 ? uint64_t(end) : 0;
+}
+
+// Current size of an open file. Seeking the stream flushes writes made through this handle and asks the host for the
+// real end, so a size changed by another handle is seen. fs::file_size is only the fallback: newlib on the Switch
+// refuses it while the file is open.
+uint64_t CurrentFileSize(FILE* fp, const fs::path& host, uint64_t fallback) {
+    if (!fp) return fallback;
+    std::fflush(fp);
+    int64_t cur = Tell(fp);
+    if (cur < 0) cur = 0;
+    SeekEnd(fp);
+    int64_t end = Tell(fp);
+    Seek(fp, uint64_t(cur));
+    if (end >= 0) return uint64_t(end);
+    std::error_code ec;
+    uint64_t size = fs::file_size(host, ec);
+    return ec ? fallback : size;
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(uint8_t(c)));
+    return s;
+}
+
+bool IsSaveName(const std::string& xbox) { return Lower(xbox).find("save.dat") != std::string::npos; }
+
+bool TruncateFile(FILE* fp, uint64_t size) {
+    if (!fp) return false;
+#ifdef _WIN32
+    return _chsize_s(_fileno(fp), int64_t(size)) == 0;
+#else
+    (void)size;
+    return false;  // callers fall back to fs::resize_file, which newlib declares
+#endif
 }
 
 void IoStatus(uint32_t iosb, uint32_t status, uint32_t info) {
@@ -202,6 +314,66 @@ std::string ReadCString(uint32_t va, size_t max) {
     return s;
 }
 
+#ifdef __SWITCH__
+// The Switch's form of WarmCityCache below. Horizon has no file cache to warm, so Data\City (5 files, about 210 MB) is
+// read into memory in the background and the title's reads are served from there; until a part is in, and without room
+// for it, they go to the SD card as before.
+const RamFile* FindRamFile(const std::string& host) {
+    if (g_ram_files.empty()) return nullptr;
+    std::string up = Upper(host);
+    for (const auto& r : g_ram_files)
+        if (r->host == up) return r.get();
+    return nullptr;
+}
+
+void LoadCityCache(const fs::path& game_dir) {
+    std::error_code ec;
+    const fs::path city = game_dir / "Data" / "City";
+    std::vector<std::pair<std::string, RamFile*>> todo;
+    uint64_t total = 0;
+    for (const auto& e : fs::directory_iterator(city, ec)) {
+        std::error_code file_ec;
+        if (!e.is_regular_file(file_ec)) continue;
+        uint64_t size = fs::file_size(e.path(), file_ec);
+        if (file_ec || !size) continue;
+        auto r = std::make_unique<RamFile>();
+        r->host = Upper(e.path().string());
+        r->size = size;
+        total += size;
+        todo.push_back({e.path().string(), r.get()});
+        g_ram_files.push_back(std::move(r));
+    }
+    if (todo.empty() || !port::RoomFor(total)) {
+        LOGR("files: city data stays on the SD card (%zu files, %llu MB)", todo.size(), (unsigned long long)(total >> 20));
+        g_ram_files.clear();
+        return;
+    }
+    std::thread([todo, total] {
+        auto t0 = std::chrono::steady_clock::now();
+        for (const auto& [path, r] : todo) {
+            FILE* in = std::fopen(path.c_str(), "rb");
+            if (!in) continue;
+            std::setvbuf(in, nullptr, _IONBF, 0);
+            auto* data = static_cast<uint8_t*>(std::malloc(size_t(r->size)));
+            r->data = data;
+            uint64_t at = 0;
+            while (data && at < r->size) {
+                size_t got = std::fread(data + at, 1, size_t(std::min<uint64_t>(r->size - at, 1 << 20)), in);
+                if (!got) break;
+                at += got;
+                r->loaded.store(at, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));  // the title's own reads get their turn
+            }
+            std::fclose(in);
+        }
+        LOGR("files: city data in memory, %llu MB in %lld ms", (unsigned long long)(total >> 20),
+             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+                 .count());
+    }).detach();
+}
+#else
+const RamFile* FindRamFile(const std::string&) { return nullptr; }
+
 // [TCSOLA patch] City data cache warm-up. File reads finish before the call returns here (the console's DVD reads
 // pend while the title runs on), so the city streaming the title does on its main thread at the start of a mission and
 // while driving held that thread for 0.6 to 1.5 s at a time on a cold disk cache (356 reads, 12 MB, 891 ms in one
@@ -237,6 +409,7 @@ void WarmCityCache(const fs::path& game_dir) {
                  .count());
     }).detach();
 }
+#endif
 
 void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     std::lock_guard<std::mutex> lock(g_links_lock);
@@ -265,7 +438,13 @@ void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     }
     const Disc* disc = MountedDisc();
     LOGI("files: D: is %s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(), data_dir.c_str());
+#ifdef __SWITCH__
+    std::error_code extras_ec;
+    g_has_extras = fs::is_directory(fs::path(game_dir) / "extras", extras_ec);
+    if (!disc) LoadCityCache(game_dir);
+#else
     if (!disc) WarmCityCache(game_dir);
+#endif
 }
 
 bool CreateSymbolicLink(const std::string& link, const std::string& target) {
@@ -292,6 +471,7 @@ struct Target {
     std::string host;                    // empty on the disc image or unmapped
     bool disc = false;                   // on the mounted disc image
     const Disc::Entry* entry = nullptr;  // there: the file or folder, null when missing
+    bool media = false;                  // one of the game's own files on the host
 };
 
 Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
@@ -334,14 +514,15 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
     // [TCSOLA patch] assets\extras lies over D:, the disc image or the extracted files alike: a file there is read
     // instead of the game's, or as well as its own (the PC soundtrack's songs, import_pc_tracks.bat). Files only:
     // folders are still the game's.
-    if (best->first == kCdRom && !parts.empty()) {
+    if (best->first == kCdRom && !parts.empty() && g_has_extras) {
         fs::path extra = MatchCase(best->second / "extras", parts);
         std::error_code ec;
-        if (fs::is_regular_file(extra, ec)) return {extra.string()};
+        if (fs::is_regular_file(extra, ec)) return {extra.string(), false, nullptr, true};
     }
-    if (best->first == kCdRom)
+    if (best->first == kCdRom) {
         if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};
-    return {MatchCase(best->second, parts).string()};
+    }
+    return {MatchCase(best->second, parts).string(), false, nullptr, best->first == kCdRom};
 }
 
 // a bare name with no device is missing in \??, any longer path misses a folder first
@@ -370,6 +551,7 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t hand
     f->entry = e;
     f->dir = e->dir;
     f->async = !(options & kSynchronousIo);
+    f->size = e->dir ? 0 : e->size;
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
     LOG_FIRST(400, "open %s", name.c_str());
@@ -439,6 +621,13 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         return kSuccess;
     }
     const char* mode = nullptr;
+    std::error_code size_ec;
+    uint64_t host_size = 0;
+    bool have_size = false;
+    if (exists && !is_dir) {
+        host_size = fs::file_size(host, size_ec);  // before fopen: newlib's fs::file_size fails on an open file
+        have_size = !size_ec;
+    }
     switch (disposition) {
         case 0:  // supersede
         case 5:  // overwrite if
@@ -481,6 +670,8 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         IoStatus(iosb, kObjectPathNotFound, 0);
         return kObjectPathNotFound;
     }
+    const bool media = kReadOnlyMedia && t.media && std::string(mode) == "r+b";
+    if (media) mode = "rb";
     FILE* fp = std::fopen(host.c_str(), mode);
     if (!fp && std::string(mode) == "r+b") fp = std::fopen(host.c_str(), "rb");  // read only media
     if (!fp) {
@@ -488,14 +679,19 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         IoStatus(iosb, kAccessDenied, 0);
         return kAccessDenied;
     }
+    std::setvbuf(fp, nullptr, _IONBF, 0);  // two handles to a save must see each other's writes at once
     auto f = std::make_shared<File>();
     f->host = host;
     f->xbox = Normalize(name);
     f->fp = fp;
+    f->media = media;
+    if (media) f->ram = FindRamFile(host);
+    f->size = have_size ? host_size : OpenFileSize(fp);
     f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
     f->async = !(options & kSynchronousIo);
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
+    if (IsSaveName(f->xbox)) LOGI("files: save open %s mode %s size %llu", f->xbox.c_str(), mode, (unsigned long long)f->size);
     LOG_FIRST(400, "open %s", name.c_str());
     return kSuccess;
 }
@@ -519,13 +715,22 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     f->xbox = Normalize(name);
     f->dir = fs::is_directory(host, ec);
     if (!f->dir) {
-        f->fp = std::fopen(host.c_str(), "r+b");
+        std::error_code size_ec;
+        uint64_t host_size = fs::file_size(host, size_ec);
+        bool have_size = !size_ec;
+        f->media = kReadOnlyMedia && t.media;
+        f->fp = f->media ? nullptr : std::fopen(host.c_str(), "r+b");
         if (!f->fp) f->fp = std::fopen(host.c_str(), "rb");
         if (!f->fp) return kAccessDenied;
+        if (f->media) f->ram = FindRamFile(host);
+        std::setvbuf(f->fp, nullptr, _IONBF, 0);  // two handles to a save must see each other's writes at once
+        f->size = have_size ? host_size : OpenFileSize(f->fp);
     }
     f->async = !(options & kSynchronousIo);
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
+    if (IsSaveName(f->xbox))
+        LOGI("files: save open %s read/write size %llu", f->xbox.c_str(), (unsigned long long)f->size);
     return kSuccess;
 }
 
@@ -574,27 +779,68 @@ static void PerfIo(const File& f, uint32_t bytes, int64_t ns) {
     }
 }
 
+// fread or fwrite between a host file and guest memory. Horizon's kernel takes the pages of a buffer it hands to the
+// file system service away from this process until the call returns, so any other thread touching them faults: the
+// render thread reading vertices the title is loading over, which the console and a PC let pass. On the Switch the
+// file system only ever sees a buffer of the runtime's own.
+static size_t HostTransfer(File& f, bool write, uint8_t* guest, size_t len) {
+#ifdef __SWITCH__
+    constexpr size_t kStaging = 256 << 10;
+    const size_t want = std::min(len, kStaging);
+    if (f.staging.size() < want) f.staging.resize(want);
+    size_t done = 0;
+    while (done < len) {
+        const size_t part = std::min(len - done, kStaging);
+        if (write) std::memcpy(f.staging.data(), guest + done, part);
+        const size_t got = write ? std::fwrite(f.staging.data(), 1, part, f.fp) : std::fread(f.staging.data(), 1, part, f.fp);
+        if (!write) std::memcpy(guest + done, f.staging.data(), got);
+        done += got;
+        if (got < part) break;
+    }
+    return done;
+#else
+    return write ? std::fwrite(guest, 1, len, f.fp) : std::fread(guest, 1, len, f.fp);
+#endif
+}
+
 static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     auto t0 = std::chrono::steady_clock::now();
     uint32_t h = a[0], event = a[1], apc = a[2], apc_ctx = a[3], iosb = a[4], buf = a[5], len = a[6], off = a[7];
     auto f = FileFromHandle(h);
     if (!f || (!f->fp && !f->entry)) return kInvalidHandle;
-    if (write && f->entry) return kAccessDenied;
+    if (write && (f->entry || f->media)) return kAccessDenied;
     ResetEvent(*f);
     std::lock_guard<std::mutex> lock(f->io);
     uint64_t pos = Offset(*f, off);
-    if (f->fp) Seek(f->fp, pos);
+    // seek on every transfer: it also flushes this handle's pending writes and drops stale read-ahead before the read
+    const uint64_t in_memory = f->ram ? f->ram->loaded.load(std::memory_order_acquire) : 0;
+    const bool ram = in_memory && (pos + len <= in_memory || in_memory == f->ram->size);
+    if (f->fp && !ram) Seek(f->fp, pos);
     uint32_t n = 0;
     while (n < len) {
         uint32_t at = pages ? R32(pages + n / 0x1000 * 8) + n % 0x1000 : buf + n;
         uint32_t chunk = pages ? std::min(len - n, 0x1000 - n % 0x1000) : len;
-        size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)
-                      : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
-                               : std::fread(HostPtr(at), 1, chunk, f->fp);
+        size_t left = ram && pos + n < in_memory ? size_t(in_memory - pos - n) : 0;
+        if (ram && left) std::memcpy(HostPtr(at), f->ram->data + pos + n, std::min<size_t>(left, chunk));
+        size_t done = ram        ? std::min<size_t>(left, chunk)
+                      : f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)
+                                 : HostTransfer(*f, write, static_cast<uint8_t*>(HostPtr(at)), chunk);
         n += uint32_t(done);
         if (done < chunk) break;
     }
     f->pos = pos + n;
+    bool save = IsSaveName(f->xbox);
+    if (write) {
+        f->size = std::max<uint64_t>(f->size, pos + n);
+        // a second handle reads a save back to verify it before either handle is closed
+        if (f->fp && std::fflush(f->fp) != 0 && save) LOGW("files: save flush failed at %llu", (unsigned long long)pos);
+    }
+    if (save)
+        LOGI("files: save %s off %llu len %u -> %u", write ? "write" : "read", (unsigned long long)pos, len, n);
+    // startup only: the movies and script archives must be reading, and the DSP image must arrive whole
+    if (!write && (f->xbox.find("dspimage") != std::string::npos || f->xbox.find("cement.rcf") != std::string::npos ||
+                   f->xbox.find("movies.rcf") != std::string::npos))
+        LOG_FIRST(24, "file: %s read off %llu len %u -> %u", f->xbox.c_str(), (unsigned long long)pos, len, n);
     if (write && n < len) return Finish(*f, 0xC000007F, n, event, apc, apc_ctx, iosb);  // disk full
     if (!write && len && !n) return Finish(*f, kEndOfFile, 0, event, apc, apc_ctx, iosb);
     uint32_t status = Finish(*f, kSuccess, n, event, apc, apc_ctx, iosb);
@@ -615,12 +861,16 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
     uint32_t h = a[0], iosb = a[1], out = a[2], len = a[3], cls = a[4];
     auto f = FileFromHandle(h);
     if (!f) return kInvalidHandle;
+    // another handle may have grown the file since this one was opened; seeking the stream sees the real size
+    if (f->fp && !f->entry && !f->media) f->size = CurrentFileSize(f->fp, f->host, f->size);
+    uint64_t size = f->dir ? 0 : f->size;
     std::error_code ec;
-    uint64_t size = f->dir ? 0 : f->entry ? f->entry->size : fs::file_size(f->host, ec);
-    if (f->fp) {
-        std::fflush(f->fp);
-        size = fs::file_size(f->host, ec);
-    }
+    bool save = IsSaveName(f->xbox);
+    if (save && (cls == 14 || cls == 20 || cls == 34))
+        LOGI("files: save query class %u size %llu pos %llu", cls, (unsigned long long)size, (unsigned long long)f->pos);
+    // the title asks a closed file for its size and gets -1; show what the handle answered during startup
+    if (f->xbox.find("dspimage") != std::string::npos || f->xbox.find(".rcf") != std::string::npos)
+        LOG_FIRST(12, "file: %s query class %u, size %llu", f->xbox.c_str(), cls, (unsigned long long)size);
     std::memset(HostPtr(out), 0, len);
     switch (cls) {
         case 4: {  // FileBasicInformation
@@ -641,9 +891,24 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
             W64(out, f->pos);
             IoStatus(iosb, kSuccess, 8);
             return kSuccess;
+        case 19:  // FileAllocationInformation
+            W64(out, (size + 0xFFF) & ~0xFFFull);
+            IoStatus(iosb, kSuccess, 8);
+            return kSuccess;
+        case 20:  // FileEndOfFileInformation
+            W64(out, size);
+            IoStatus(iosb, kSuccess, 8);
+            return kSuccess;
+        case 6:  // FileInternalInformation
+            W64(out, uint64_t(h));
+            IoStatus(iosb, kSuccess, 8);
+            return kSuccess;
+        case 8:  // FileAccessInformation
+            W32(out, 0x0012019Fu);  // FILE_ALL_ACCESS
+            IoStatus(iosb, kSuccess, 4);
+            return kSuccess;
         case 34:  // FileNetworkOpenInformation
-            if (f->entry) FillNetworkInfo(out, *f->entry);
-            else FillNetworkInfo(out, f->host);
+            FillNetworkInfo(out, *f);
             IoStatus(iosb, kSuccess, 0x38);
             return kSuccess;
         case 22:  // FileModeInformation
@@ -662,17 +927,28 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     if (!f) return kInvalidHandle;
     if (f->entry && cls != 14 && cls != 4) return kAccessDenied;
     std::error_code ec;
+    bool save = IsSaveName(f->xbox);
     switch (cls) {
         case 14:  // position
             f->pos = R64(in);
+            if (save) LOGI("files: save seek %llu", (unsigned long long)f->pos);
             break;
         case 19:  // allocation: only a size below the end of file cuts it
         case 20:  // end of file
             if (f->fp) {
                 std::lock_guard<std::mutex> lock(f->io);
                 std::fflush(f->fp);
-                uint64_t size = fs::file_size(f->host, ec);
-                if (cls == 20 || R64(in) < size) fs::resize_file(f->host, R64(in), ec);
+                uint64_t current = CurrentFileSize(f->fp, f->host, f->size);
+                uint64_t want = R64(in);
+                f->size = current;
+                if (save) LOGI("files: save truncate %llu (was %llu)", (unsigned long long)want, (unsigned long long)current);
+                if (cls == 20 || want < current) {
+                    if (TruncateFile(f->fp, want)) f->size = want;
+                    else {
+                        fs::resize_file(f->host, want, ec);
+                        if (!ec) f->size = want;
+                    }
+                }
             }
             break;
         case 13:  // disposition

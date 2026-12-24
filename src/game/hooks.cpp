@@ -19,7 +19,9 @@
 #include <vector>
 #include <unordered_map>
 
+#ifndef __SWITCH__
 #include <imgui.h>
+#endif
 
 #include "app/app.h"
 #include "kernel/disc.h"
@@ -437,6 +439,12 @@ constexpr uint32_t kAudioRecord = TC_SEL(0x0028AD7Cu, 0x0028AAA8u);  // VOLUME M
 std::atomic<bool> g_audio_entries{false};
 // FPS choices: the runtime's frame cap (app::Pace reads it every frame, so a change applies at once)
 constexpr uint32_t kFpsChoices[2] = {30, 60};
+// DISPLAY MODE and RESOLUTION are about the PC's window; the Switch always fills its one screen
+#ifdef __SWITCH__
+constexpr bool kHostWindow = false;
+#else
+constexpr bool kHostWindow = true;
+#endif
 
 std::atomic<bool> g_display_entries{false};
 std::mutex g_labels_lock;
@@ -692,8 +700,10 @@ X86_FUNC(TC_SEL(sub_0015AA10, sub_0015A8B0)) {
     }
     ExtendStrings();
     g_screen = screen;
-    g_mode_panel = MakePanel(ctx, screen, mode_choices, kSubPanel, kBackMode);
-    g_res_panel = MakePanel(ctx, screen, res_choices, kSubPanel, kBackRes);
+    if (kHostWindow) {
+        g_mode_panel = MakePanel(ctx, screen, mode_choices, kSubPanel, kBackMode);
+        g_res_panel = MakePanel(ctx, screen, res_choices, kSubPanel, kBackRes);
+    }
     WriteLabel(kLabelScreen, "SCREEN");
     WriteLabel(kLabelScreenChoice, "ORIGINAL");
     WriteLabel(kLabelScreenChoice + 1, "WIDESCREEN");
@@ -874,8 +884,9 @@ X86_FUNC(TC_SEL(sub_00147060, sub_00146FE0)) {
                                           {1, LabelId(kLabelRes), kSubPanel, kOpenRes, 0},
                                           {1, LabelId(kLabelScreen), kSubPanel, kOpenWide, 0},
                                           {1, LabelId(kLabelFps), kSubPanel, kOpenFps, 0}};
-            if (AppendEntries(kDisplayRecord, 2, extra, 4))
-                LOGR("tc: display screen has DISPLAY MODE, RESOLUTION, SCREEN and FPS entries");
+            constexpr uint32_t kSkip = kHostWindow ? 0 : 2;  // SCREEN and FPS only
+            if (AppendEntries(kDisplayRecord, 2, extra + kSkip, 4 - kSkip))
+                LOGR("tc: display screen has %sSCREEN and FPS entries", kHostWindow ? "DISPLAY MODE, RESOLUTION, " : "");
             else
                 LOGR("tc: display screen record is not as expected, no display entries added");
         }
@@ -1222,6 +1233,7 @@ X86_FUNC(TC_SEL(sub_00156F90, sub_00156E70)) {
 // (GameInfo::window) and put in ImGui's font atlas as glyphs of their own. Only if that file cannot be read is it
 // Arial Bold, white with a dark outline.
 // =============================================================================================
+#ifndef __SWITCH__
 namespace {
 std::mutex g_caption_lock;
 std::string g_caption_artist, g_caption_title;
@@ -1426,6 +1438,15 @@ void TcUi(double) {
     CenteredText(draw, font, size, title_y - gap, color, caption, artist);  // none when there is no artist
     CenteredText(draw, font, size, title_y, color, caption, title);
 }
+#else
+// the Switch's Vulkan renderer has no ImGui pass: the caption only goes to the log. TcUi runs once a frame from
+// app::Pace (port/switch/switch_app.cpp).
+void TcShowSongCaption(const std::string& artist, const std::string& title) {
+    LOGR("tc: song caption (not drawn on the Switch): %s / %s", artist.c_str(), title.c_str());
+}
+void TcBlinkTick();
+void TcUi(double) { TcBlinkTick(); }
+#endif
 
 // =============================================================================================
 // Music cues: thiscall music.Cue(cue, fade), the game's music player (a global) starting the music for a cue.

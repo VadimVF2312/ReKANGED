@@ -1,5 +1,6 @@
 // Direct3D 8 (XDK 4831, 5659 and 5849) entry points the title calls, implemented on the host renderer.
 // Resource creation, locking and the XG helpers stay recompiled: they only manage memory.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,6 +8,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -106,6 +108,12 @@ bool InCode(uint32_t va);  // cpu/dispatch.cpp
 namespace d3d {
 
 namespace {
+
+// A/B switch: 0 draws on the title's thread, as before
+#ifndef XBE_RENDER_THREAD
+#define XBE_RENDER_THREAD 1
+#endif
+constexpr bool kRenderThread = XBE_RENDER_THREAD;
 
 // D3D globals of this build
 constexpr hle::Va kDevice = SYM(D3D_Device);        // the static CDevice, g_pDevice points at it
@@ -257,6 +265,8 @@ void UpdateViewportConstants() {
     if (!g_own_constants) {
         g_state.vsc[58] = {hw, -hh, (v.max_z - v.min_z) * g_state.zscale, 0};
         g_state.vsc[59] = {v.x + g_state.ss_offset_x + hw, v.y + g_state.ss_offset_y + hh, v.min_z * g_state.zscale, 0};
+        gpu::MarkVsc(58);
+        gpu::MarkVsc(59);
     }
     // the viewport as the library's SetViewport stores it, for inlined readers
     if (XDK_CDevice_Viewport != xdk::kUnknown) {
@@ -308,14 +318,16 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
         g_backend = gpu::CreateBackend();
         if (!g_backend->Init(w, h)) {
             LOGE("d3d: renderer init failed");
+#ifdef _WIN32
             // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
             MessageBoxW(nullptr,
                         L"Direct3D 12 could not be started. Make sure your graphics card supports it and its driver "
                         L"is up to date.",
                         app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
+#endif
             kernel::Shutdown(1);
         }
-        g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
+        if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
     }
     g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
     SetDev(kDevRenderTarget, g_buffers[1]);
@@ -399,6 +411,8 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     g_state = gpu::State{};
     gpu::MarkAllSimple();
     gpu::g_simple_tracked = true;
+    gpu::MarkAllVsc();
+    gpu::g_vsc_tracked = true;
     SetFrameBuffers("CreateDevice", a[4]);
     // 60 Hz, widescreen
     if (XDK_CDevice_DisplayFlags != xdk::kUnknown) SetDev(XDK_CDevice_DisplayFlags, 0x400000 | (app::Widescreen() ? 0x10000 : 0));
@@ -980,7 +994,10 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
             g_state.vs = it->second;
             // constants declared with the shader load when it is selected
             for (auto& [reg, v] : it->second->constants)
-                if (reg < 192) g_state.vsc[reg] = v;
+                if (reg < 192) {
+                    g_state.vsc[reg] = v;
+                    gpu::MarkVsc(reg);
+                }
         } else {
             LOG_FIRST(8, "d3d: SetVertexShader with unknown handle %08X", h);
         }
@@ -990,25 +1007,37 @@ HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 0) {
     uint32_t reg = a[0];
-    if (reg < 192) std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+    if (reg < 192) {
+        std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+        gpu::MarkVsc(reg);
+    }
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1, 0) {
     uint32_t reg = a[0];
-    if (reg < 192) std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+    if (reg < 192) {
+        std::memcpy(g_state.vsc[reg].data(), HostPtr(a[1]), 16);
+        gpu::MarkVsc(reg);
+    }
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant4, 0) {
     uint32_t reg = a[0], src = a[1];
-    for (uint32_t i = 0; i < 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+    for (uint32_t i = 0; i < 4 && reg + i < 192; i++) {
+        std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+        gpu::MarkVsc(reg + i);
+    }
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstantNotInlineFast, 1) {
     uint32_t reg = a[0], src = a[1], dwords = a[2];
-    for (uint32_t i = 0; i < dwords / 4 && reg + i < 192; i++) std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+    for (uint32_t i = 0; i < dwords / 4 && reg + i < 192; i++) {
+        std::memcpy(g_state.vsc[reg + i].data(), HostPtr(src + i * 16), 16);
+        gpu::MarkVsc(reg + i);
+    }
     return 0;
 }
 
@@ -1486,6 +1515,7 @@ bool ApplyConstant(uint32_t m, uint32_t v) {
     if (m < kConstantData || m >= kConstantDataEnd) return false;
     if (g_constant_register < kConstantRegisters) {
         std::memcpy(&g_state.vsc[g_constant_register][g_constant_component], &v, 4);
+        gpu::MarkVsc(g_constant_register);
     }
     if (++g_constant_component == 4) {
         g_constant_component = 0;

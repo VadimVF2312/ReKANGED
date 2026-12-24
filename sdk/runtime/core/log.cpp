@@ -10,6 +10,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace logx {
@@ -18,6 +22,20 @@ static std::mutex g_mutex;
 static FILE* g_file = nullptr;
 static std::string g_path;
 static auto g_start = std::chrono::steady_clock::now();
+static auto g_last_flush = g_start;
+
+#ifdef NDEBUG
+// XBE_VERBOSE=1 in a release build keeps the Info and Warn lines too, for finding where a game stops. The Switch has
+// no console and the SD log is the only diagnostic channel, so there it is always on.
+bool kVerbose = [] {
+#ifdef __SWITCH__
+    return true;
+#else
+    const char* v = std::getenv("XBE_VERBOSE");
+    return v && *v && *v != '0';
+#endif
+}();
+#endif
 
 constexpr int kKeep = 30;
 
@@ -31,6 +49,7 @@ static int RunNumber(const fs::path& file, const std::string& prefix) {
 
 void Init(const std::string& dir, const std::string& prefix, bool append) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_last_flush = std::chrono::steady_clock::now();
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (!kVerbose) {
@@ -68,14 +87,39 @@ void Write(Level lv, const char* fmt, ...) {
     n = std::min(n, int(sizeof(line)) - 1);
     if (g_file) {
         std::fwrite(line, 1, size_t(n), g_file);
+#ifdef __SWITCH__
+        // Keep the tail on the SD card: a hard hang or reset would otherwise lose everything in the stdio buffer.
+        // The first 15 s flush every line; afterwards at most once a second (warn/error always flush at once).
+        const auto now = std::chrono::steady_clock::now();
+        const double since_init = std::chrono::duration<double>(now - g_start).count();
+        if (since_init < 15.0 || lv >= Level::Warn ||
+            std::chrono::duration<double>(now - g_last_flush).count() >= 1.0) {
+            std::fflush(g_file);
+            g_last_flush = now;
+        }
+#else
         if (lv >= Level::Warn) std::fflush(g_file);
+#endif
     }
     std::fwrite(line, 1, size_t(n), stderr);
+#ifdef __ANDROID__
+    int prio = ANDROID_LOG_INFO;
+    if (lv == Level::Debug) prio = ANDROID_LOG_DEBUG;
+    else if (lv == Level::Warn) prio = ANDROID_LOG_WARN;
+    else if (lv == Level::Error) prio = ANDROID_LOG_ERROR;
+    __android_log_write(prio, "ScarfaceDroid", msg);
+#endif
 }
 
 void Flush() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file) std::fflush(g_file);
+}
+
+void TryFlush() {
+    if (!g_mutex.try_lock()) return;
+    if (g_file) std::fflush(g_file);
+    g_mutex.unlock();
 }
 
 }  // namespace logx

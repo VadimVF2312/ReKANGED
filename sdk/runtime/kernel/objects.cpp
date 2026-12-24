@@ -153,6 +153,7 @@ ObjectRef FromPointer(uint32_t guest) {
     uint32_t serial = g_serial++;
     g_by_ptr[guest] = {o, serial};
     Stamp(guest, serial);
+    LOG_FIRST(8, "objects: first use of dispatcher type %u at %08X", unsigned(type), guest);
     return o;
 }
 
@@ -271,7 +272,15 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
 
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
     SuspendPoint();
+    // publish what this thread is about to block on, so the heartbeat can show a hung startup
+    Thread* self = Current();
+    if (self) {
+        self->wait_type.store(objs.empty() ? 0xFFFFFFFFu : uint32_t(objs[0]->type), std::memory_order_relaxed);
+        self->wait_guest.store(objs.empty() ? 0 : objs[0]->guest, std::memory_order_relaxed);
+        self->wait_return.store(self->ctx ? R32(self->ctx->esp) : 0, std::memory_order_relaxed);
+    }
     uint32_t r = WaitFor(objs, wait_all, timeout, alertable);
+    if (self) self->wait_type.store(0xFFFFFFFFu, std::memory_order_relaxed);
     SuspendPoint();
     return r;
 }

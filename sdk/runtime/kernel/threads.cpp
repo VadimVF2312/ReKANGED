@@ -6,8 +6,19 @@
 
 #include "kernel/kernel.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#ifdef __ANDROID__
+namespace cpu_affinity {
+void PinGuestMainThreadFromRuntime();
+void PinBackgroundThreadFromRuntime(const char* role);
+}
+#endif
 
 namespace kernel {
 
@@ -47,6 +58,8 @@ void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size) {
     W32(e + 0x20, t.stack_top - stack_size);    // KTHREAD.StackLimit
     W32(e + 0x28, t.tls);                       // KTHREAD.TlsData
     W32(e + 0x12C, t.id);                       // ETHREAD.UniqueThread
+    LOGI("thread %X setup: stack_size %X tls_size %X top %08X limit %08X tls %08X kpcr %08X ethread %08X", t.id,
+         stack_size, tls_size, t.stack_top, t.stack_top - stack_size, t.tls, t.kpcr, t.ethread);
 }
 
 void InitContext(Thread& t, X86Context& ctx) {
@@ -57,6 +70,7 @@ void InitContext(Thread& t, X86Context& ctx) {
     ctx.mxcsr = 0x1F80;  // SSE exceptions masked, round to nearest
     ctx.thread_handle = 0;
     t.ctx = &ctx;
+    LOGI("thread %X context: esp %08X fs %08X", t.id, ctx.esp, ctx.fs_base);
 }
 
 void Register(const ThreadRef& t) {
@@ -78,6 +92,7 @@ void MarkExited(Thread& t, uint32_t code) {
 }
 
 void NameHostThread(const char* name) {
+#ifdef _WIN32
     wchar_t w[64];
     size_t i = 0;
     for (; name[i] && i < 63; i++) w[i] = wchar_t(name[i]);
@@ -85,11 +100,15 @@ void NameHostThread(const char* name) {
     using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
     static Fn set = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
     if (set) set(GetCurrentThread(), w);
+#else
+    pthread_setname_np(pthread_self(), name);
+#endif
 }
 
 // recompiled code nests host frames as deep as the guest's calls, give it room
 void Spawn(std::function<void()> fn) {
     auto* f = new std::function<void()>(std::move(fn));
+#ifdef _WIN32
     auto entry = [](void* p) -> DWORD {
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
         (*g)();
@@ -97,6 +116,32 @@ void Spawn(std::function<void()> fn) {
     };
     HANDLE h = ::CreateThread(nullptr, 64u << 20, entry, f, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (h) ::CloseHandle(h);
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+#if defined(__SWITCH__)
+    // the fiber stacks are real heap too; the game's threads need less than 64 MB of address space here
+    pthread_attr_setstacksize(&attr, 16u << 20);
+#elif defined(__ANDROID__)
+    pthread_attr_setstacksize(&attr, 16u << 20);
+#else
+    pthread_attr_setstacksize(&attr, 64u << 20);
+#endif
+    pthread_t th;
+    int err = pthread_create(&th, &attr, [](void* p) -> void* {
+        std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
+        (*g)();
+        return nullptr;
+    }, f);
+    if (err != 0) {
+        LOGE("threads: pthread_create failed (%d), the guest thread will not run", err);
+        delete f;
+        pthread_attr_destroy(&attr);
+        return;
+    }
+    pthread_detach(th);
+    pthread_attr_destroy(&attr);
+#endif
 }
 
 }  // namespace
@@ -108,6 +153,22 @@ X86Context& CurrentContext() { return *t_current->ctx; }
 std::vector<ThreadRef> Threads() {
     std::lock_guard<std::mutex> lock(g_threads_lock);
     return g_threads;
+}
+
+// one line per live guest thread: the last kernel export it entered and the object it is blocked on now
+void DumpThreads() {
+    static const char* kTypes[] = {"event", "semaphore", "mutant", "timer", "thread", "file", "symlink", "device", "queue", "object"};
+    for (const ThreadRef& t : Threads()) {
+        uint32_t wait = t->wait_type.load(std::memory_order_relaxed);
+        const char* what = "running";
+        if (wait == 0xFE) what = "sleeping";
+        else if (wait != 0xFFFFFFFFu) what = wait < 10 ? kTypes[wait] : "?";
+        const char* name = t->hle_name.load(std::memory_order_relaxed);
+        LOGR("thread %X: last %s (#%u) return %08X, %s %08X (return %08X), suspend %d", t->id, name ? name : "-",
+             t->hle_ordinal.load(std::memory_order_relaxed), t->hle_return.load(std::memory_order_relaxed), what,
+             t->wait_guest.load(std::memory_order_relaxed), t->wait_return.load(std::memory_order_relaxed),
+             t->suspend.load(std::memory_order_relaxed));
+    }
 }
 
 struct StartInfo {
@@ -135,6 +196,13 @@ void StartThread(ThreadRef t) {
         char name[32];
         std::snprintf(name, sizeof(name), "guest %X", t->id);
         NameHostThread(name);
+#ifdef __ANDROID__
+        if (t->id == 0x10 || t->id == 0x14) {
+            cpu_affinity::PinGuestMainThreadFromRuntime();
+        } else {
+            cpu_affinity::PinBackgroundThreadFromRuntime(name);
+        }
+#endif
         X86Context ctx;
         InitContext(*t, ctx);
         {
@@ -170,6 +238,9 @@ void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
     Spawn([t, fn, n] {
         t_current = t;
         NameHostThread(n.c_str());
+#ifdef __ANDROID__
+        cpu_affinity::PinBackgroundThreadFromRuntime(n.c_str());
+#endif
         X86Context ctx;
         InitContext(*t, ctx);
         fn(ctx);
@@ -185,7 +256,11 @@ void ExitThread(uint32_t code) {
         Unregister(t);
     }
     t_current.reset();
+#ifdef _WIN32
     ::ExitThread(code);
+#else
+    pthread_exit(nullptr);
+#endif
 }
 
 void Resume(Thread& t) {

@@ -63,4 +63,5 @@ private:
     std::map<std::string, size_t> unimpl_;
     size_t insn_count_ = 0;
     int ret_bytes_ = -1;
+    bool pivot_ret_ = false;  // the body reloads esp from memory (fiber switch)
 };

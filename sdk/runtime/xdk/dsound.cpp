@@ -1260,8 +1260,14 @@ static uint32_t EffectsDesc(const std::vector<uint8_t>& img, const char* name, u
     XDK_REQUIRE("dsound", XDK_KEY(EffectsImage_Skip0), XDK_KEY(EffectsImage_Skip1), XDK_KEY(EffectsImage_Desc));
     auto u32 = [&](size_t o) { uint32_t v = 0; if (o + 4 <= img.size()) std::memcpy(&v, &img[o], 4); return v; };
     size_t t = XDK_EffectsImage_Desc + size_t(u32(XDK_EffectsImage_Skip0) + u32(XDK_EffectsImage_Skip1)) * 4;
-    uint32_t count = std::min<uint32_t>(u32(t), 64);
-    LOGI("dsound: effects image %s, %u effects", name, count);
+    uint32_t raw = u32(t);
+    // the descriptor's count must also fit in what the image holds after the table: a stale count is not a reason to
+    // read past the file or to ask the guest allocator for gigabytes
+    size_t room = t <= img.size() ? img.size() - t : 0;
+    uint32_t fits = room > 8 ? uint32_t((room - 8) / 32) : 0;
+    uint32_t count = std::min<uint32_t>(raw, std::min<uint32_t>(64, fits));
+    LOGI("dsound: effects image %s, %zu bytes, table %zu, %u effects (raw %u, room %zu)", name, img.size(), t, count,
+         raw, room);
     uint32_t desc = mem::AllocSystem(8 + std::max(count, 1u) * 32);
     W32(desc, count);
     W32(desc + 4, u32(t + 4));
@@ -1271,6 +1277,7 @@ static uint32_t EffectsDesc(const std::vector<uint8_t>& img, const char* name, u
         uint32_t d = desc + 8 + i * 32;
         for (int k = 0; k < 4; k++) {
             uint32_t size = u32(m + k * 8 + 4);
+            if (size > img.size()) size = 0;  // a segment that cannot be inside this image
             uint32_t seg = mem::AllocSystem(std::max(size, 0x40u));
             std::memset(HostPtr(seg), 0, std::max(size, 0x40u));
             uint32_t at = u32(m + k * 8);
@@ -1299,14 +1306,62 @@ HLE_STDCALL(XAudioDownloadEffectsImage, 4) {
     } else {
         ReadGameFile(name, img);
     }
+    LOGI("dsound: effects image %s from %s, %zu bytes", name.c_str(), (a[2] & 1) ? "section" : "file", img.size());
     uint32_t desc = EffectsDesc(img, name.c_str(), a[1]);
     if (a[3]) W32(a[3], desc);
     return 0;
 }
 
+// The title asks the file for its size after closing it, so the third argument can arrive as -1. The image header
+// still says where its table and segments are; probe committed guest memory for the end instead of trusting a size.
+static size_t GuestImageSize(uint32_t guest) {
+    constexpr uint32_t kMax = 16u << 20;
+    if (!guest) return 0;
+    auto gu32 = [&](uint32_t off) -> uint32_t {
+        if (off >= kMax || !mem::IsCommitted(guest + off)) return 0;
+        return R32(guest + off);
+    };
+    if (!mem::IsCommitted(guest)) return 0;
+    uint32_t s0 = gu32(XDK_EffectsImage_Skip0), s1 = gu32(XDK_EffectsImage_Skip1);
+    if (s0 > kMax / 4 || s1 > kMax / 4) return 0;
+    uint32_t t = XDK_EffectsImage_Desc + (s0 + s1) * 4;
+    if (t >= kMax) return 0;
+    uint32_t count = std::min<uint32_t>(gu32(t), 64);
+    size_t end = size_t(t) + 8 + size_t(count) * 32;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t m = t + 8 + size_t(i) * 32;
+        if (m + 32 > kMax) break;
+        for (int k = 0; k < 4; k++) {
+            uint32_t at = gu32(uint32_t(m + k * 8)), size = gu32(uint32_t(m + k * 8 + 4));
+            if (at >= kMax || size > kMax - at) continue;
+            end = std::max<size_t>(end, size_t(at) + size);
+        }
+    }
+    end = std::min<size_t>(end, kMax);
+    for (size_t off = 0; off < end; off += 0x1000)
+        if (!mem::IsCommitted(guest + uint32_t(off))) return off;
+    return end;
+}
+
 // (this, image, size, location, descriptor out): the title loaded the image itself
 HLE_STDCALL(IDirectSound_DownloadEffectsImage, 5) {
-    std::vector<uint8_t> img(static_cast<uint8_t*>(HostPtr(a[1])), static_cast<uint8_t*>(HostPtr(a[1])) + a[2]);
+    // the size comes from the guest: a bad read must not turn into a host allocation of that size
+    if (!a[1]) {
+        LOGE("dsound: effects image with a null pointer rejected");
+        return 0x88780096u;  // DSERR_INVALIDPARAM
+    }
+    size_t len = a[2];
+    if (a[2] == 0xFFFFFFFFu || a[2] == 0 || a[2] > (16u << 20)) {
+        len = GuestImageSize(a[1]);
+        if (!len) {
+            LOGE("dsound: effects image at %08X with size %u rejected", a[1], a[2]);
+            return 0x88780096u;
+        }
+        LOGI("dsound: effects image at %08X, size %u unknown, header says %zu bytes", a[1], a[2], len);
+    } else {
+        LOGI("dsound: effects image at %08X, %u bytes", a[1], a[2]);
+    }
+    std::vector<uint8_t> img(static_cast<uint8_t*>(HostPtr(a[1])), static_cast<uint8_t*>(HostPtr(a[1])) + len);
     uint32_t desc = EffectsDesc(img, "from memory", a[3]);
     if (a[4]) W32(a[4], desc);
     return 0;

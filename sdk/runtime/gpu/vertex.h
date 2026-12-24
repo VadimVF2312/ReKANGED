@@ -17,6 +17,10 @@ enum VertexDecode : uint8_t {
     kDecodeIntW1,    // SHORT3
     kDecodePacked,   // NORMPACKED3, 11:11:10 signed in a uint
     kDecodeFloat2H,  // x y w as 3 floats
+    // 32 bit elements off dword alignment, read as pairs of 16 bit halves (Vulkan only)
+    kDecodePacked16,  // NORMPACKED3 in two halves
+    kDecodeFloat1U,   // FLOAT1 in two halves
+    kDecodeFloat2U,   // FLOAT2 in four halves
 };
 
 // a buffer the draw reads: guest vertices as they are, or the float4 copy converted on the CPU
@@ -49,6 +53,7 @@ struct Assembled {
     uint32_t index_count = 0;         // 0: an unindexed draw of draw_count vertices
     uint32_t draw_count = 0;
     int32_t base_vertex = 0;
+    bool converted = false;           // the slow path ran: every element turned into a float4 on the CPU
     std::array<std::vector<uint8_t>, 16> gathered;  // raw vertices copied in draw order when the indices are sparse
 };
 

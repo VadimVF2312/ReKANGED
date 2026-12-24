@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -5,13 +6,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <mutex>
+#include <typeinfo>
 #include <unordered_set>
 #include <vector>
 
@@ -20,8 +24,13 @@
 #include "kernel/kernel.h"
 #include "xdk/hle.h"
 
+#ifdef _WIN32
 #include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+#endif
 
+#ifdef _WIN32
 // the C runtime functions the game code DLL calls, passed on to the DLLs that have them
 #pragma comment(linker, "/EXPORT:memcpy=vcruntime140.memcpy")
 #pragma comment(linker, "/EXPORT:memmove=vcruntime140.memmove")
@@ -40,16 +49,24 @@
 #pragma comment(linker, "/EXPORT:exp2=ucrtbase.exp2")
 #pragma comment(linker, "/EXPORT:ldexp=ucrtbase.ldexp")
 #pragma comment(linker, "/EXPORT:frexp=ucrtbase.frexp")
+#endif
 
 namespace {
 
-std::vector<X86Func*> g_table;  // one slot per code byte
-std::vector<bool> g_continuation;
-uint32_t g_lo = 0, g_hi = 0;
+std::vector<uintptr_t> g_table_raw;  // bit 0 = continuation flag, upper bits = X86Func*
+const uintptr_t* g_table_ptr = nullptr;
+uint32_t g_lo = 0, g_hi = 0, g_span = 0;
+#ifdef _WIN32
 // the recompiled code's tables, exported by the game code DLL
 const X86FuncMapping* g_mappings = nullptr;
 const uint32_t* g_continuations = nullptr;
 uint32_t g_entry = 0;
+#else
+// the headless harness links them in
+const X86FuncMapping* g_mappings = X86FuncMappings;
+const uint32_t* g_continuations = X86Continuations;
+uint32_t g_entry = X86EntryPoint;
+#endif
 
 struct Export {
     const char* name = nullptr;
@@ -65,6 +82,7 @@ constexpr uint32_t kKernelThunkBase = 0xFE000000;
 
 namespace dispatch {
 
+#ifdef _WIN32
 // the game code DLL and its tables; data comes by name, as the delay loaded imports carry only functions
 bool Load(const std::filesystem::path& dll) {
     HMODULE m = LoadLibraryW(dll.c_str());
@@ -85,23 +103,35 @@ bool Load(const std::filesystem::path& dll) {
     g_entry = *entry;
     return true;
 }
+#endif
 
 uint32_t EntryPoint() { return g_entry; }
 bool InCode(uint32_t va) { return va >= g_lo && va < g_hi; }
 
 void Init() {
-    g_table.assign(g_hi - g_lo, nullptr);
+#ifndef _WIN32
+    g_lo = X86CodeBase;
+    g_hi = X86CodeEnd;
+#ifdef IMAGE_NAMED
+    hle::ResolveSymbols(X86Symbols);
+#endif
+#endif
+    g_span = g_hi - g_lo;
+    g_table_raw.assign(g_span, 0);
     size_t n = 0;
     for (const X86FuncMapping* m = g_mappings; m->host; m++, n++)
-        if (m->guest >= g_lo && m->guest < g_hi) g_table[m->guest - g_lo] = m->host;
-    g_continuation.assign(g_hi - g_lo, false);
+        if (m->guest >= g_lo && m->guest < g_hi)
+            g_table_raw[m->guest - g_lo] = reinterpret_cast<uintptr_t>(m->host);
     for (const uint32_t* c = g_continuations; *c; c++)
-        if (*c >= g_lo && *c < g_hi) g_continuation[*c - g_lo] = true;
+        if (*c >= g_lo && *c < g_hi) g_table_raw[*c - g_lo] |= uintptr_t(1);
+    g_table_ptr = g_table_raw.data();
     LOGI("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
 }
 
 X86Func* Find(uint32_t guest) {
-    if (guest >= g_lo && guest < g_hi) return g_table[guest - g_lo];
+    const uint32_t off = guest - g_lo;
+    if (__builtin_expect(off < g_span, 1))
+        return reinterpret_cast<X86Func*>(g_table_ptr[off] & ~uintptr_t(1));
     return nullptr;
 }
 
@@ -120,14 +150,25 @@ uint32_t HostThunk(X86Func* fn) {
 
 uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordinal * 4; }
 
+// An exception escaping an HLE function unwinds through the recompiled guest frames and reaches std::terminate;
+// without this log the crash report only shows the guest stack. Keep it allocation-free: the heap may be the reason.
+void LogHleThrow(const char* kind, uint32_t id, const char* name, const std::exception& e, X86Context& ctx) {
+    LOGE("%s %u (%s) threw %s: %s (return address %08X)", kind, id, name ? name : "?", typeid(e).name(),
+         e.what(), kernel::R32(ctx.esp));
+}
+
 }  // namespace dispatch
 
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
-    if (target >= g_lo && target < g_hi && g_continuation[target - g_lo]) throw X86Resume{target, ctx.esp};
-    if (X86Func* f = dispatch::Find(target)) {
-        f(ctx, base);
-        return;
+    const uint32_t off = target - g_lo;
+    if (__builtin_expect(off < g_span, 1)) {
+        const uintptr_t entry = g_table_ptr[off];
+        if (__builtin_expect((entry & 1u) == 0 && entry != 0, 1)) {
+            reinterpret_cast<X86Func*>(entry)(ctx, base);
+            return;
+        }
+        if (entry & 1u) throw X86Resume{target, ctx.esp};
     }
     if (target >= kKernelThunkBase && target < kKernelThunkBase + 400 * 4) {
         x86_kernel(ctx, base, (target - kKernelThunkBase) / 4);
@@ -141,7 +182,17 @@ void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
             if (i < dispatch::g_host_thunks.size()) f = dispatch::g_host_thunks[i];
         }
         if (f) {
-            f(ctx, base);
+            try {
+                f(ctx, base);
+            } catch (const X86Resume&) {
+                throw;
+            } catch (const std::exception& e) {
+                dispatch::LogHleThrow("host thunk", target, "guest", e, ctx);
+                throw;
+            } catch (...) {
+                LOGE("host thunk %08X threw an unknown exception (return address %08X)", target, kernel::R32(ctx.esp));
+                throw;
+            }
             return;
         }
     }
@@ -158,7 +209,26 @@ void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r) {
 
 void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal) {
     if (ordinal < 400 && g_exports[ordinal].fn) {
-        g_exports[ordinal].fn(ctx, base);
+        // the heartbeat reads these to show where a stuck guest thread is; keep them current before any blocking
+        if (kernel::Thread* self = kernel::Current()) {
+            self->hle_ordinal.store(ordinal, std::memory_order_relaxed);
+            self->hle_return.store(kernel::R32(ctx.esp), std::memory_order_relaxed);
+            const char* name = g_exports[ordinal].name;
+            if (!name) name = kernel::OrdinalName(ordinal);
+            self->hle_name.store(name ? name : "?", std::memory_order_relaxed);
+        }
+        try {
+            g_exports[ordinal].fn(ctx, base);
+        } catch (const X86Resume&) {
+            throw;
+        } catch (const std::exception& e) {
+            dispatch::LogHleThrow("kernel export", ordinal, kernel::ExportName(ordinal), e, ctx);
+            throw;
+        } catch (...) {
+            LOGE("kernel export %u (%s) threw an unknown exception (return address %08X)", ordinal,
+                 kernel::ExportName(ordinal), kernel::R32(ctx.esp));
+            throw;
+        }
         return;
     }
     LOGE("kernel export %u (%s) is not implemented, return address %08X", ordinal, kernel::ExportName(ordinal),
@@ -235,7 +305,9 @@ void x86_trap(X86Context& ctx, uint32_t va, const char* what) {
     LOGE("guest trap at %08X: %s", va, what);
     kernel::LogGuestStack(ctx, 64);
     logx::Flush();
+#ifdef _WIN32
     __debugbreak();
+#endif
     std::abort();
 }
 
@@ -243,10 +315,10 @@ uint32_t x86_trace(X86Context& ctx, uint32_t va, uint32_t ret) {
     using kernel::R32;
     if (!ret) {
         ret = R32(ctx.esp);
-        LOGI("trace %08X from %08X (%08X, %08X, %08X, %08X) ecx %08X", va, ret, R32(ctx.esp + 4), R32(ctx.esp + 8),
-             R32(ctx.esp + 12), R32(ctx.esp + 16), ctx.ecx);
+        LOGI("trace %08X from %08X (%08X, %08X, %08X, %08X) ecx %08X esp %08X esi %08X ebp %08X", va, ret, R32(ctx.esp + 4),
+             R32(ctx.esp + 8), R32(ctx.esp + 12), R32(ctx.esp + 16), ctx.ecx, ctx.esp, ctx.esi, ctx.ebp);
     } else {
-        LOGI("trace %08X returned %08X to %08X", va, ctx.eax, ret);
+        LOGI("trace %08X returned %08X to %08X esp %08X esi %08X ebp %08X", va, ctx.eax, ret, ctx.esp, ctx.esi, ctx.ebp);
     }
     return ret;
 }

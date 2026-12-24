@@ -62,6 +62,37 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
                 for (auto* x : {&it->second.on_true, &it->second.on_false})
                     if (x->set && !x->ret) targets.insert(x->to);
     }
+    // A function that both saves esp to memory and reloads esp from memory is a cooperative stack
+    // switch (guest fibers). Its ret has to change host stacks, not return to the recompiler's caller.
+    // Frame-relative epilogues (leave / SEH) use ebp and must not match, so require a non-ebp base and
+    // the same displacement on the save and the load.
+    {
+        bool saves = false, loads = false;
+        uint32_t save_disp = 0, load_disp = 0;
+        auto frame_based = [](const ZydisDecodedOperand& o) {
+            return o.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                   (o.mem.base == ZYDIS_REGISTER_EBP || o.mem.base == ZYDIS_REGISTER_ESP);
+        };
+        for (uint32_t va : body) {
+            const Insn* i = an_.InsnAt(va);
+            ZydisDecodedInstruction in;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if (!i || !an_.Decode(va, in, ops) || in.mnemonic != ZYDIS_MNEMONIC_MOV ||
+                in.operand_count_visible != 2)
+                continue;
+            if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[0].reg.value == ZYDIS_REGISTER_ESP &&
+                ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && !frame_based(ops[1])) {
+                loads = true;
+                load_disp = uint32_t(ops[1].mem.disp.value);
+            }
+            if (ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value == ZYDIS_REGISTER_ESP &&
+                ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && !frame_based(ops[0])) {
+                saves = true;
+                save_disp = uint32_t(ops[0].mem.disp.value);
+            }
+        }
+        pivot_ret_ = saves && loads && save_disp == load_disp;
+    }
     body_.clear();
     if (body.empty()) Line(F("\tx86_trap(ctx, 0x%X, \"function was not decoded\");", entry));
     for (size_t i = 0; i < body.size(); i++) {
