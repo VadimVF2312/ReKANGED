@@ -26,6 +26,8 @@ const std::string& Root();
 // a host thread's stack (recompiled code nests host frames as deep as the guest's calls)
 size_t ThreadStackSize();
 void ThreadStarted();
+// the calling thread only gets time the game leaves over: any core, below the default priority
+void BackgroundThread();
 void TakeCore(int core);
 uint64_t ThreadCpuNs();
 bool LogToStderr();

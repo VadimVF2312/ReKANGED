@@ -13,6 +13,9 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
+#ifdef __SWITCH__
+#include "switch_platform.h"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -35,6 +38,40 @@ bool kVerbose = [] {
     return v && *v && *v != '0';
 #endif
 }();
+#endif
+
+#ifdef __SWITCH__
+// A flush to the SD card can take tens of milliseconds, a visible hitch on the render thread. Lines collect in g_pending
+// and a background thread writes them; errors and the first seconds are still written before Write returns.
+// Lock order: g_io_mutex, then g_mutex.
+static std::mutex g_io_mutex;
+static std::string g_pending;
+
+static void DrainIoLocked() {
+    std::string lines;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        lines.swap(g_pending);
+    }
+    if (!g_file || lines.empty()) return;
+    std::fwrite(lines.data(), 1, lines.size(), g_file);
+    std::fflush(g_file);
+}
+
+static void Drain() {
+    std::lock_guard<std::mutex> io(g_io_mutex);
+    DrainIoLocked();
+}
+
+static void StartWriter() {
+    std::thread([] {
+        port::BackgroundThread();
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            Drain();
+        }
+    }).detach();
+}
 #endif
 
 constexpr int kKeep = 30;
@@ -66,6 +103,9 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
     std::snprintf(name, sizeof(name), "%s_%03d.log", prefix.c_str(), runs.empty() ? 1 : runs.back().first + 1);
     g_path = (fs::path(dir) / name).string();
     g_file = std::fopen(g_path.c_str(), "w");
+#ifdef __SWITCH__
+    StartWriter();
+#endif
 }
 
 const std::string& Path() { return g_path; }
@@ -80,24 +120,16 @@ void Write(Level lv, const char* fmt, ...) {
     double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
     static const char* names[] = {"debug", "info", "warn", "error", "info"};
     auto tid = std::hash<std::thread::id>()(std::this_thread::get_id()) & 0xFFFF;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     char line[4300];
     int n = kVerbose ? std::snprintf(line, sizeof(line), "[%9.3f] [%s] [t%04zx] %s\n", t, names[int(lv)], size_t(tid), msg)
                      : std::snprintf(line, sizeof(line), "[%9.3f] %s%s\n", t, lv == Level::Error ? "error: " : "", msg);
     n = std::min(n, int(sizeof(line)) - 1);
     if (g_file) {
-        std::fwrite(line, 1, size_t(n), g_file);
 #ifdef __SWITCH__
-        // Keep the tail on the SD card: a hard hang or reset would otherwise lose everything in the stdio buffer.
-        // The first 15 s flush every line; afterwards at most once a second (warn/error always flush at once).
-        const auto now = std::chrono::steady_clock::now();
-        const double since_init = std::chrono::duration<double>(now - g_start).count();
-        if (since_init < 15.0 || lv >= Level::Warn ||
-            std::chrono::duration<double>(now - g_last_flush).count() >= 1.0) {
-            std::fflush(g_file);
-            g_last_flush = now;
-        }
+        g_pending.append(line, size_t(n));
 #else
+        std::fwrite(line, 1, size_t(n), g_file);
         if (lv >= Level::Warn) std::fflush(g_file);
 #endif
     }
@@ -109,17 +141,38 @@ void Write(Level lv, const char* fmt, ...) {
     else if (lv == Level::Error) prio = ANDROID_LOG_ERROR;
     __android_log_write(prio, "ScarfaceDroid", msg);
 #endif
+    lock.unlock();
+#ifdef __SWITCH__
+    if (lv == Level::Error || t < 15.0) Drain();
+#endif
 }
 
 void Flush() {
+#ifdef __SWITCH__
+    Drain();
+#else
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_file) std::fflush(g_file);
+#endif
 }
 
 void TryFlush() {
+#ifdef __SWITCH__
+    if (!g_io_mutex.try_lock()) return;
+    if (g_mutex.try_lock()) {
+        if (g_file) {
+            std::fwrite(g_pending.data(), 1, g_pending.size(), g_file);
+            std::fflush(g_file);
+        }
+        g_pending.clear();
+        g_mutex.unlock();
+    }
+    g_io_mutex.unlock();
+#else
     if (!g_mutex.try_lock()) return;
     if (g_file) std::fflush(g_file);
     g_mutex.unlock();
+#endif
 }
 
 }  // namespace logx

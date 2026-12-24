@@ -1169,58 +1169,17 @@ VkShaderModule ShaderCache::GetOrCompile(uint64_t key, bool is_fragment, const s
     return GetOrCompile(key, is_fragment, [&glsl]() { return glsl; });
 }
 
-VkShaderModule ShaderCache::GetOrCompile(uint64_t key, bool is_fragment,
-                                         const std::function<std::string()>& build_glsl) {
-    const uint64_t full_key = key ^ (is_fragment ? 0x9E3779B97F4A7C15ull : 0x517CC1B727220A95ull);
-    std::lock_guard<std::mutex> lk(lock_);
-    if (auto it = modules_.find(full_key); it != modules_.end()) {
-        return it->second;
-    }
+namespace {
+uint64_t FullKey(uint64_t key, bool is_fragment) {
+    return key ^ (is_fragment ? 0x9E3779B97F4A7C15ull : 0x517CC1B727220A95ull);
+}
+}  // namespace
 
-    const std::vector<uint32_t>* spv_ptr = nullptr;
-    if (auto sit = spv_cache_.find(full_key); sit != spv_cache_.end()) {
-        spv_ptr = &sit->second;
-        ++disk_hits_;
-    } else {
-        const std::string glsl = build_glsl();
-#ifdef __SWITCH__
-        // The Switch build links glslang (shaderc has no devkitPro port); same GLSL 450 in, SPIR-V 1.0 out.
-        std::vector<uint32_t> spv;
-        std::string error;
-        if (!switch_vk::CompileGlslToSpv(glsl, is_fragment, spv, error)) {
-            LOGE("vk_sh: glslang %s error (key=%016llX): %s\n--- SOURCE ---\n%s", is_fragment ? "FS" : "VS",
-                 static_cast<unsigned long long>(full_key), error.c_str(), glsl.c_str());
-            modules_[full_key] = VK_NULL_HANDLE;
-            return VK_NULL_HANDLE;
-        }
-#else
-        static shaderc::Compiler compiler;
-        shaderc::CompileOptions opts;
-        opts.SetSourceLanguage(shaderc_source_language_glsl);
-        opts.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
-        opts.SetOptimizationLevel(shaderc_optimization_level_performance);
-        const shaderc_shader_kind kind = is_fragment ? shaderc_fragment_shader : shaderc_vertex_shader;
-        auto res = compiler.CompileGlslToSpv(glsl, kind, is_fragment ? "nv2a.frag" : "nv2a.vert", opts);
-        if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
-            LOGE("vk_sh: shaderc %s error (key=%016llX):\n%s\n--- SOURCE ---\n%s",
-                 is_fragment ? "FS" : "VS", static_cast<unsigned long long>(full_key),
-                 res.GetErrorMessage().c_str(), glsl.c_str());
-            modules_[full_key] = VK_NULL_HANDLE;
-            return VK_NULL_HANDLE;
-        }
-        std::vector<uint32_t> spv(res.cbegin(), res.cend());
-#endif
-        auto [ins, _] = spv_cache_.emplace(full_key, std::move(spv));
-        spv_ptr = &ins->second;
-        dirty_ = true;
-        ++version_;
-        ++misses_;
-    }
-
+VkShaderModule ShaderCache::MakeModuleLocked(uint64_t full_key, const std::vector<uint32_t>& spv) {
     VkShaderModuleCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = spv_ptr->size() * sizeof(uint32_t);
-    smci.pCode = spv_ptr->data();
+    smci.codeSize = spv.size() * sizeof(uint32_t);
+    smci.pCode = spv.data();
     VkShaderModule mod = VK_NULL_HANDLE;
     if (vkCreateShaderModule(device_, &smci, nullptr, &mod) != VK_SUCCESS) {
         LOGE("vk_sh: vkCreateShaderModule failed (%016llX)", static_cast<unsigned long long>(full_key));
@@ -1228,6 +1187,66 @@ VkShaderModule ShaderCache::GetOrCompile(uint64_t key, bool is_fragment,
     }
     modules_[full_key] = mod;
     return mod;
+}
+
+bool ShaderCache::Find(uint64_t key, bool is_fragment, VkShaderModule& out) {
+    const uint64_t full_key = FullKey(key, is_fragment);
+    std::lock_guard<std::mutex> lk(lock_);
+    if (auto it = modules_.find(full_key); it != modules_.end()) {
+        out = it->second;
+        return true;
+    }
+    auto sit = spv_cache_.find(full_key);
+    if (sit == spv_cache_.end()) return false;
+    ++disk_hits_;
+    out = MakeModuleLocked(full_key, sit->second);
+    return true;
+}
+
+VkShaderModule ShaderCache::GetOrCompile(uint64_t key, bool is_fragment,
+                                         const std::function<std::string()>& build_glsl) {
+    VkShaderModule found = VK_NULL_HANDLE;
+    if (Find(key, is_fragment, found)) return found;
+    const uint64_t full_key = FullKey(key, is_fragment);
+    // Compiled without the lock, so a background compile never holds up the render thread's lookups.
+    auto failed = [&] {
+        std::lock_guard<std::mutex> lk(lock_);
+        modules_.emplace(full_key, VK_NULL_HANDLE);
+        return VkShaderModule(VK_NULL_HANDLE);
+    };
+    const std::string glsl = build_glsl();
+#ifdef __SWITCH__
+    // The Switch build links glslang (shaderc has no devkitPro port); same GLSL 450 in, SPIR-V 1.0 out.
+    std::vector<uint32_t> spv;
+    std::string error;
+    if (!switch_vk::CompileGlslToSpv(glsl, is_fragment, spv, error)) {
+        LOGE("vk_sh: glslang %s error (key=%016llX): %s\n--- SOURCE ---\n%s", is_fragment ? "FS" : "VS",
+             static_cast<unsigned long long>(full_key), error.c_str(), glsl.c_str());
+        return failed();
+    }
+#else
+    static shaderc::Compiler compiler;
+    shaderc::CompileOptions opts;
+    opts.SetSourceLanguage(shaderc_source_language_glsl);
+    opts.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
+    opts.SetOptimizationLevel(shaderc_optimization_level_performance);
+    const shaderc_shader_kind kind = is_fragment ? shaderc_fragment_shader : shaderc_vertex_shader;
+    auto res = compiler.CompileGlslToSpv(glsl, kind, is_fragment ? "nv2a.frag" : "nv2a.vert", opts);
+    if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
+        LOGE("vk_sh: shaderc %s error (key=%016llX):\n%s\n--- SOURCE ---\n%s",
+             is_fragment ? "FS" : "VS", static_cast<unsigned long long>(full_key),
+             res.GetErrorMessage().c_str(), glsl.c_str());
+        return failed();
+    }
+    std::vector<uint32_t> spv(res.cbegin(), res.cend());
+#endif
+    std::lock_guard<std::mutex> lk(lock_);
+    if (auto it = modules_.find(full_key); it != modules_.end()) return it->second;  // another thread was first
+    auto [ins, _] = spv_cache_.emplace(full_key, std::move(spv));
+    dirty_ = true;
+    ++version_;
+    ++misses_;
+    return MakeModuleLocked(full_key, ins->second);
 }
 
 }  // namespace vk_sh

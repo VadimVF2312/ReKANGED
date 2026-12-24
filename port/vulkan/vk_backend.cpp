@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -13,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <pthread.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -189,6 +191,7 @@ struct Target {
     VkDeviceMemory fb_mem = VK_NULL_HANDLE;
     VkImageView fb_view = VK_NULL_HANDLE;
     VkImageLayout fb_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t fb_draw = 0;  // the draw it was last made readable for
 
     // Pending clear folded into LOAD_OP_CLEAR on next RenderPass open
     bool pending_clear_color = false;
@@ -749,6 +752,50 @@ State SpriteStageZero(const State& s) {
     return moved;
 }
 
+// The stages whose texture the pixel shader takes a sample of that reaches its output, a bit each. A title leaves old
+// textures bound to stages its shader ignores. Mirrors vk_sh::PixelGlsl, and says yes where that is in doubt.
+uint32_t SampledStages(const State& s) {
+    uint32_t used = 0;
+    if (!s.ps) {
+        for (int i = 0; i < 4 && s.tss[size_t(i)][kTssColorOp] > 1u; ++i) used |= 1u << i;
+        return used;
+    }
+    const uint32_t* d = s.ps->def;
+    const uint32_t modes = s.rs[kRsPsTextureModes];
+    uint32_t fetched = 0;
+    bool dependent = false;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t m = (modes >> (i * 5)) & 0x1Fu;
+        if (m && m != 4 && m != 5 && m != 0xA && m != 0x11) fetched |= 1u << i;
+        if (m >= 6) dependent = true;  // may read another stage's result
+        if (s.tss[size_t(i)][kTssAlphaKill] == 4) used |= 1u << i;
+    }
+    if (dependent) return fetched;
+    if (modes & 0x1Fu) used |= 1u;  // r0.a starts as t0.a
+    auto inputs = [&](uint32_t v) {
+        for (int b = 0; b < 32; b += 8) {
+            const uint32_t reg = (v >> b) & 0xFu;
+            if (reg >= 8 && reg <= 11) used |= 1u << (reg - 8);
+        }
+    };
+    const uint32_t n = std::min<uint32_t>(d[53] & 0xFFu, 8u);
+    for (uint32_t i = 0; i < n; ++i) {
+        inputs(d[i]);
+        inputs(d[34 + i]);
+    }
+    inputs(d[8]);
+    inputs(d[9] & 0xFFFFFF00u);
+    return fetched & used;
+}
+
+// everything a draw pipeline is made from, as kept in cache/pipelines.list
+struct PsoRecord {
+    PsoKey key;
+    uint32_t buffers = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(PsoRecord) % 8 == 0);
+
 class VulkanBackend final : public Backend {
 public:
     ~VulkanBackend() override;
@@ -893,7 +940,28 @@ private:
     VkSampler GetStageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed, bool lin_ok);
     VkDescriptorSet GetOrCreateTexSet(const VkImageView views[4], const VkSampler samplers[4]);
 
-    VkPipeline GetDrawPipeline(const PsoKey& k, const Assembled& a, VkShaderModule vs, VkShaderModule fs, VkRenderPass rp);
+    struct PsoJob {
+        PsoRecord rec;
+        uint64_t hash = 0;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        std::string vs_glsl, fs_glsl;  // empty: the shader cache has it
+    };
+    struct PsoDone {
+        PsoRecord rec;
+        uint64_t hash = 0;
+        VkPipeline pso = VK_NULL_HANDLE;
+    };
+    static uint64_t PsoHash(const PsoKey& k, VkRenderPass rp) { return Hash(&k, sizeof(k), Hash(&rp, sizeof(rp))); }
+    // true when the pipeline is known, null if it could not be made
+    bool FindDrawPipeline(const PsoKey& k, VkRenderPass rp, uint64_t& hash, VkPipeline& out);
+    // called on the compiler thread too: touches nothing but its arguments and what Init set up
+    VkPipeline CreateDrawPipeline(const PsoKey& k, uint32_t buffers, VkShaderModule vs, VkShaderModule fs, VkRenderPass rp);
+    void KeepDrawPipeline(const PsoRecord& rec, uint64_t hash, VkPipeline pso, bool record);
+    void QueuePipeline(PsoJob&& job);
+    void TakeFinishedPipelines();
+    void CompilerLoop();
+    void StopCompiler();
+    void PrewarmPipelines();
     VkPipeline GetUtilPipeline(const char* tag, VkShaderModule vs, VkShaderModule fs, VkFormat color_fmt,
                                bool is_depth, uint8_t color_mask, bool alpha_over, VkRenderPass rp);
 
@@ -941,6 +1009,22 @@ private:
     std::unordered_map<uint64_t, VkFramebuffer> framebuffers_;
     std::unordered_map<uint64_t, VkPipeline> psos_;
     std::unordered_map<uint64_t, VkPipeline> util_psos_;
+    std::unordered_set<uint64_t> pso_pending_;  // handed to the compiler thread
+    std::mutex compile_mutex_;
+    std::condition_variable compile_cv_;
+    std::deque<PsoJob> compile_jobs_;
+    std::vector<PsoDone> compile_done_;
+    pthread_t compile_thread_{};
+    bool compile_running_ = false;
+    bool compile_stop_ = false;
+
+    // hitches and copies since the last vk_perf_hitch line
+    uint32_t sampled_stages_ = 0xF;  // SampledStages of the current draw
+    uint64_t ln_fb_copy_ = 0, ln_fb_inplace_ = 0, ln_fb_unused_ = 0;
+    uint64_t ln_late_draws_ = 0, ln_sync_pso_ = 0, ln_sync_pso_ns_ = 0, ln_async_pso_ = 0;
+    uint64_t ln_frames_ = 0, ln_slow_ = 0;
+    double ln_worst_ms_ = 0.0;
+    uint64_t ln_wait_ns_ = 0;
     std::unordered_map<uint64_t, VkSampler> samplers_;
     std::unordered_map<uint64_t, VkShaderModule> vs_l1_;
     std::unordered_map<uint64_t, VkShaderModule> fs_l1_;
@@ -1251,7 +1335,9 @@ void VulkanBackend::PollCompletedSerial() {
         return;
     }
     for (Frame& f : frames_) {
-        std::lock_guard<std::mutex> flk(f.fence_mutex);
+        // the title's thread holds the lock while it waits for that frame: not finished, and not worth waiting for here
+        std::unique_lock<std::mutex> flk(f.fence_mutex, std::try_to_lock);
+        if (!flk.owns_lock()) continue;
         if (f.submitted && vkGetFenceStatus(dev_, f.fence) == VK_SUCCESS) {
             AdvanceCompletedSerial(f.fence_serial);
             f.submitted = false;
@@ -1683,10 +1769,12 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     LOGR("vk_backend: initialized guest=%ux%u scale=%.2f bc=%u lazy_depth=%u timeline_sem=%u r32f_lin=%u depth_lin=%u",
          width, height, scale_, unsigned(ctx_->HasBC()), unsigned(ctx_->HasLazyMemory()),
          unsigned(timeline_sem_ != VK_NULL_HANDLE), unsigned(r32f_linear_), unsigned(depth_linear_));
+    PrewarmPipelines();
     return true;
 }
 
 VulkanBackend::~VulkanBackend() {
+    StopCompiler();
     if (!dev_) return;
     if (ctx_) ctx_->InvalidatePublished();
     {
@@ -2227,7 +2315,25 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 }
 
 VkImageView VulkanBackend::EnsureFeedback(Target& t) {
+    const bool in_place = !app::AndroidSettings().feedback_copies;
+    const bool again = t.fb_draw == total_draws_;  // a second stage of the same draw
+    t.fb_draw = total_draws_;
+    if (again && (in_place || t.fb_view)) return in_place ? t.sample_view : t.fb_view;
     EndRenderPass(RpEndReason::Fb);
+    if (in_place) {
+        // The console reads the pixels it is about to overwrite. NVIDIA's GPU can do the same once earlier draws have
+        // left its caches (GL_NV_texture_barrier), and NVK keeps an image the same way in every layout.
+        ln_fb_inplace_++;
+        VkCommandBuffer cb = CurFrame().cmd;
+        TransitionImageRaw(cb, t.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, t.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        return t.sample_view;
+    }
+    ln_fb_copy_++;
     if (!t.fb_image) {
         if (!CreateImage2D(t.w, t.h, 1, 1, VK_IMAGE_TYPE_2D, 0, t.fmt,
                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -2479,15 +2585,16 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
                                              DrawTextures& stages, bool) {
     TexInfo& info = stages.info[stage];
     if (&t == cur_draw_ds_) return dummy_2d_view_;
-    bool feedback = (&t == cur_draw_rt_);
+    const bool feedback = (&t == cur_draw_rt_);
+    const bool used = (sampled_stages_ >> stage) & 1u;
     stages.rt[stage] = true;
     info.flags |= kTexTarget;
     info.kind = kTex2D;
     if (t.depth) {
-        if (t.transient_lazy) PromoteDepthToPersistent(t);
+        if (used && t.transient_lazy) PromoteDepthToPersistent(t);
         info.shadow = (d.format == 0x2Cu || d.format == 0x30u) ? 2 : 1;
         stages.linear_ok[stage] = depth_linear_;
-    } else if (LatchCpuWrite(t)) {
+    } else if (used && LatchCpuWrite(t)) {
         Surface su;
         su.header = s.textures[size_t(stage)];
         UploadTarget(t, su);
@@ -2499,7 +2606,16 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
         stages.wide[stage] = k;
         info.flags |= kTexWide;
     }
-    if (feedback) return EnsureFeedback(t);
+    if (!used) {  // the shader key stays as it was, only the work for the picture is left out
+        if (feedback) ln_fb_unused_++;
+        return info.shadow ? dummy_shadow_view_ : dummy_2d_view_;
+    }
+    if (feedback) {
+        LOG_FIRST(12, "vk_backend: draw %llu samples its own target %08X (%ux%u) in stage %d: ps=%d modes=%05X z=%u blend=%u",
+                  static_cast<unsigned long long>(total_draws_), t.data, t.w, t.h, stage, int(s.ps != nullptr),
+                  s.rs[kRsPsTextureModes], s.rs[kRsZEnable], SimpleState(s, kMBlendEnable));
+        return EnsureFeedback(t);
+    }
 
     if (t.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         EndRenderPass(RpEndReason::RtTex);
@@ -2580,6 +2696,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
 }
 
 void VulkanBackend::PrepareDrawTextures(const State& s, DrawTextures& stages, bool) {
+    sampled_stages_ = SampledStages(s);
     for (int i = 0; i < 4; ++i) {
         stages.info[i] = {};
         stages.views[i] = dummy_2d_view_;
@@ -2767,18 +2884,150 @@ VkDescriptorSet VulkanBackend::GetOrCreateTexSet(const VkImageView views[4], con
     return keep(set);
 }
 
-VkPipeline VulkanBackend::GetDrawPipeline(const PsoKey& k, const Assembled& a,
-                                          VkShaderModule vs, VkShaderModule fs, VkRenderPass rp) {
-    if (last_pso_ && last_pso_rp_ == rp && !std::memcmp(&last_pso_key_, &k, sizeof(k))) return last_pso_;
-    auto keep = [&](VkPipeline v) {
-        std::memcpy(&last_pso_key_, &k, sizeof(k));
-        last_pso_rp_ = rp;
-        last_pso_ = v;
-        return v;
-    };
-    uint64_t hk = Hash(&k, sizeof(k), Hash(&rp, sizeof(rp)));
-    if (auto it = psos_.find(hk); it != psos_.end()) return keep(it->second);
+bool VulkanBackend::FindDrawPipeline(const PsoKey& k, VkRenderPass rp, uint64_t& hash, VkPipeline& out) {
+    if (last_pso_ && last_pso_rp_ == rp && !std::memcmp(&last_pso_key_, &k, sizeof(k))) {
+        out = last_pso_;
+        return true;
+    }
+    hash = PsoHash(k, rp);
+    auto it = psos_.find(hash);
+    if (it == psos_.end()) return false;
+    std::memcpy(&last_pso_key_, &k, sizeof(k));
+    last_pso_rp_ = rp;
+    last_pso_ = out = it->second;
+    return true;
+}
 
+void VulkanBackend::KeepDrawPipeline(const PsoRecord& rec, uint64_t hash, VkPipeline pso, bool record) {
+    pso_pending_.erase(hash);
+    if (!psos_.emplace(hash, pso).second) {  // the render thread needed it before the compiler had it; never drawn with
+        if (pso) vkDestroyPipeline(dev_, pso, nullptr);
+        return;
+    }
+#if defined(__SWITCH__)
+    if (record && pso) ctx_->AddPipelineRecord(&rec, sizeof(rec));
+#else
+    (void)rec;
+    (void)record;
+#endif
+}
+
+void VulkanBackend::QueuePipeline(PsoJob&& job) {
+    pso_pending_.insert(job.hash);
+    {
+        std::lock_guard<std::mutex> lk(compile_mutex_);
+        compile_jobs_.push_back(std::move(job));
+    }
+    if (!compile_running_) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16u << 20);  // glslang and the driver's compiler recurse deeply
+        compile_stop_ = false;
+        compile_running_ = pthread_create(&compile_thread_, &attr, [](void* self) -> void* {
+            static_cast<VulkanBackend*>(self)->CompilerLoop();
+            return nullptr;
+        }, this) == 0;
+        pthread_attr_destroy(&attr);
+        if (!compile_running_) {  // compile here then, and do not come back
+            LOGE("vk_backend: no compiler thread, pipelines are made on the render thread");
+            app::AndroidSettings().async_shaders = false;
+            std::lock_guard<std::mutex> lk(compile_mutex_);
+            compile_jobs_.clear();
+            pso_pending_.clear();
+            return;
+        }
+    }
+    compile_cv_.notify_one();
+}
+
+void VulkanBackend::CompilerLoop() {
+#if defined(__SWITCH__)
+    port::BackgroundThread();
+#endif
+    for (;;) {
+        PsoJob job;
+        {
+            std::unique_lock<std::mutex> lk(compile_mutex_);
+            compile_cv_.wait(lk, [this] { return compile_stop_ || !compile_jobs_.empty(); });
+            if (compile_stop_) return;
+            job = std::move(compile_jobs_.front());
+            compile_jobs_.pop_front();
+        }
+        auto module = [&](uint64_t key, bool fragment, const std::string& glsl) {
+            VkShaderModule m = VK_NULL_HANDLE;
+            if (ctx_->Shaders().Find(key, fragment, m) || glsl.empty()) return m;
+            return ctx_->Shaders().GetOrCompile(key, fragment, glsl);
+        };
+        VkShaderModule vs = module(job.rec.key.vs, false, job.vs_glsl);
+        VkShaderModule fs = module(job.rec.key.ps, true, job.fs_glsl);
+        VkPipeline pso = vs && fs ? CreateDrawPipeline(job.rec.key, job.rec.buffers, vs, fs, job.rp) : VK_NULL_HANDLE;
+        std::lock_guard<std::mutex> lk(compile_mutex_);
+        compile_done_.push_back({job.rec, job.hash, pso});
+    }
+}
+
+void VulkanBackend::TakeFinishedPipelines() {
+    if (pso_pending_.empty()) return;
+    std::vector<PsoDone> done;
+    {
+        std::lock_guard<std::mutex> lk(compile_mutex_);
+        done.swap(compile_done_);
+    }
+    for (const PsoDone& d : done) KeepDrawPipeline(d.rec, d.hash, d.pso, true);
+    ln_async_pso_ += done.size();
+}
+
+void VulkanBackend::StopCompiler() {
+    if (!compile_running_) return;
+    {
+        std::lock_guard<std::mutex> lk(compile_mutex_);
+        compile_stop_ = true;
+    }
+    compile_cv_.notify_one();
+    pthread_join(compile_thread_, nullptr);
+    compile_running_ = false;
+    for (const PsoDone& d : compile_done_) {
+        if (d.pso) vkDestroyPipeline(dev_, d.pso, nullptr);
+    }
+    compile_done_.clear();
+}
+
+// Makes the pipelines of earlier runs while the screen is still black. With the shader and pipeline caches on the SD card
+// that is mostly reading them back.
+void VulkanBackend::PrewarmPipelines() {
+#if defined(__SWITCH__)
+    constexpr double kMaxSeconds = 8.0;
+    const std::vector<uint8_t> list = ctx_->PipelineRecords(sizeof(PsoRecord));
+    const size_t count = list.size() / sizeof(PsoRecord);
+    if (!count) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    size_t made = 0, unknown = 0, i = 0;
+    for (; i < count && seconds() < kMaxSeconds; ++i) {
+        PsoRecord rec;
+        std::memcpy(&rec, list.data() + i * sizeof(rec), sizeof(rec));
+        if (rec.buffers > 16) continue;
+        VkRenderPass rp = compat_rps_[rec.key.has_rt ? 1 : 0][rec.key.has_ds ? 1 : 0];
+        VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+        if (!rp || !ctx_->Shaders().Find(rec.key.vs, false, vs) || !ctx_->Shaders().Find(rec.key.ps, true, fs) || !vs ||
+            !fs) {
+            ++unknown;
+            continue;
+        }
+        const uint64_t hash = PsoHash(rec.key, rp);
+        if (psos_.count(hash)) continue;
+        if (VkPipeline pso = CreateDrawPipeline(rec.key, rec.buffers, vs, fs, rp)) {
+            KeepDrawPipeline(rec, hash, pso, false);
+            ++made;
+        }
+    }
+    LOGR("vk_backend: %zu of %zu known pipelines made in %.2f s before the game (%zu without shaders, %zu left for later)",
+         made, count, seconds(), unknown, count - i);
+#endif
+}
+
+VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, uint32_t buffers, VkShaderModule vs, VkShaderModule fs,
+                                             VkRenderPass rp) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -2791,10 +3040,11 @@ VkPipeline VulkanBackend::GetDrawPipeline(const PsoKey& k, const Assembled& a,
 
     VkVertexInputBindingDescription bindings[16]{};
     VkVertexInputAttributeDescription attrs[16]{};
-    uint32_t nb = a.buffer_count;
+    const bool strip = (k.topo & 0x10u) != 0;
+    uint32_t nb = buffers;
     uint32_t na = 0;
     for (uint32_t i = 0; i < nb; ++i) {
-        bindings[i] = {i, a.buffers[i].stride, VK_VERTEX_INPUT_RATE_VERTEX};
+        bindings[i] = {i, k.strides[i], VK_VERTEX_INPUT_RATE_VERTEX};
     }
     for (uint32_t r = 0; r < 16; ++r) {
         if (!((k.regs >> r) & 1u)) continue;
@@ -2813,8 +3063,8 @@ VkPipeline VulkanBackend::GetDrawPipeline(const PsoKey& k, const Assembled& a,
     const uint32_t base_topo = k.topo & 0xFu;
     VkPipelineInputAssemblyStateCreateInfo ias{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     if (base_topo == uint32_t(Topology::Points)) ias.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-    else if (base_topo == uint32_t(Topology::Lines)) ias.topology = a.strip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-    else ias.topology = a.strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    else if (base_topo == uint32_t(Topology::Lines)) ias.topology = strip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    else ias.topology = strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
     VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vps.viewportCount = 1;
@@ -2880,10 +3130,11 @@ VkPipeline VulkanBackend::GetDrawPipeline(const PsoKey& k, const Assembled& a,
 
     VkPipeline pso = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(dev_, ctx_->PipelineCache(), 1, &gpci, nullptr, &pso) != VK_SUCCESS) {
-        LOGE("vk_backend: vkCreateGraphicsPipelines failed (key=%016llX)", static_cast<unsigned long long>(hk));
+        LOGE("vk_backend: vkCreateGraphicsPipelines failed (vs=%016llX ps=%016llX)",
+             static_cast<unsigned long long>(k.vs), static_cast<unsigned long long>(k.ps));
+        pso = VK_NULL_HANDLE;
     }
-    psos_[hk] = pso;
-    return keep(pso);
+    return pso;
 }
 
 VkPipeline VulkanBackend::GetUtilPipeline(const char* tag, VkShaderModule vs, VkShaderModule fs, VkFormat,
@@ -3301,20 +3552,16 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (sh.sprite) sh.vkey ^= 0x3C3C0000ull;
     if (!sh.prog) sh.vkey = Hash(&sh.fk, sizeof(sh.fk), sh.vkey);
 
+    // a shader that is not known yet is compiled below, with its pipeline
+    bool vs_known = true, fs_known = true;
     if (auto it = vs_l1_.find(sh.vkey); it != vs_l1_.end()) {
         sh.vs = it->second;
     } else {
-        sh.vs = ctx_->Shaders().GetOrCompile(sh.vkey, false, [&] {
-            return sh.prog
-                ? vk_sh::VertexProgramGlsl(s.vs->program, a.regs, a.decode, sh.quad, sh.point, sh.sprite,
-                                           ctx_->MaxPointSize())
-                : vk_sh::FixedVertexGlsl(a.regs, a.pretransformed, a.decode, sh.fk, sh.quad, sh.point, sh.sprite,
-                                         ctx_->MaxPointSize());
-        });
+        vs_known = ctx_->Shaders().Find(sh.vkey, false, sh.vs);
         if (sh.vs) vs_l1_[sh.vkey] = sh.vs;
     }
     mark(kStShader);
-    if (!sh.vs) return;
+    if (vs_known && !sh.vs) return;
 
     DrawTextures stages{};
     PrepareDrawTextures(s, stages, sh.prog);
@@ -3326,11 +3573,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (auto it = fs_l1_.find(sh.pkey); it != fs_l1_.end()) {
         sh.fs = it->second;
     } else {
-        sh.fs = ctx_->Shaders().GetOrCompile(sh.pkey, true, [&] { return vk_sh::PixelGlsl(pk, sh.sprite); });
+        fs_known = ctx_->Shaders().Find(sh.pkey, true, sh.fs);
         if (sh.fs) fs_l1_[sh.pkey] = sh.fs;
     }
     mark(kStShader);
-    if (!sh.fs) return;
+    if (fs_known && !sh.fs) return;
 
     bool clamp_uv = AnyStageWraps(s) && UnitTexcoords(a);
     VkSampler smps[4]{};
@@ -3391,7 +3638,50 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     k.sprite = sh.sprite ? 1u : 0u;
 
     VkRenderPass compat_rp = compat_rps_[rt ? 1 : 0][ds ? 1 : 0];
-    VkPipeline pso = GetDrawPipeline(k, a, sh.vs, sh.fs, compat_rp);
+    VkPipeline pso = VK_NULL_HANDLE;
+    uint64_t pso_hash = 0;
+    if (!FindDrawPipeline(k, compat_rp, pso_hash, pso)) {
+        auto vs_glsl = [&] {
+            return sh.prog
+                ? vk_sh::VertexProgramGlsl(s.vs->program, a.regs, a.decode, sh.quad, sh.point, sh.sprite,
+                                           ctx_->MaxPointSize())
+                : vk_sh::FixedVertexGlsl(a.regs, a.pretransformed, a.decode, sh.fk, sh.quad, sh.point, sh.sprite,
+                                         ctx_->MaxPointSize());
+        };
+        auto fs_glsl = [&] { return vk_sh::PixelGlsl(pk, sh.sprite); };
+        PsoRecord rec;
+        rec.key = k;
+        rec.buffers = a.buffer_count;
+        // Only the 3D scene on the screen's own target may appear a few frames late: it is drawn again every frame. The
+        // rest (menus, full screen passes, pictures rendered once into a texture) waits for its shader.
+        const bool can_wait = app::AndroidSettings().async_shaders && rt && ds && rt->gw == guest_w_ &&
+                              rt->gh == guest_h_ && s.rs[kRsZEnable] != 0;
+        if (can_wait) {
+            if (!pso_pending_.count(pso_hash)) {
+                PsoJob job;
+                job.rec = rec;
+                job.hash = pso_hash;
+                job.rp = compat_rp;
+                if (!vs_known) job.vs_glsl = vs_glsl();
+                if (!fs_known) job.fs_glsl = fs_glsl();
+                QueuePipeline(std::move(job));
+            }
+            ln_late_draws_++;
+            mark(kStPso);
+            return;
+        }
+        const auto sync_t0 = std::chrono::steady_clock::now();
+        if (!vs_known) sh.vs = ctx_->Shaders().GetOrCompile(sh.vkey, false, vs_glsl);
+        if (!fs_known) sh.fs = ctx_->Shaders().GetOrCompile(sh.pkey, true, fs_glsl);
+        if (sh.vs && sh.fs) pso = CreateDrawPipeline(k, a.buffer_count, sh.vs, sh.fs, compat_rp);
+        psos_.emplace(pso_hash, pso);
+#if defined(__SWITCH__)
+        if (pso) ctx_->AddPipelineRecord(&rec, sizeof(rec));
+#endif
+        ln_sync_pso_++;
+        ln_sync_pso_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - sync_t0).count());
+    }
     if (!pso) return;
 
     VkCommandBuffer cmd = CurFrame().cmd;
@@ -4127,6 +4417,7 @@ void VulkanBackend::Present(const Surface& front) {
         }
     }
     const uint64_t wait_before = sec_wait_ns_;
+    TakeFinishedPipelines();
     if (CurFrame().cmd == VK_NULL_HANDLE) BeginCommandBuffer();
 
     Target* t = EnsureTarget(front, false);
@@ -4182,6 +4473,13 @@ void VulkanBackend::Present(const Surface& front) {
     if (pub_slot >= 0) {
         ctx_->EndPublishSlot(pub_slot, gamma_enabled_, presents_ + 1);
     }
+#if defined(__SWITCH__)
+    {
+        const uint64_t ns = ctx_->TakePresentWaitNs();
+        sec_wait_ns_ += ns;
+        ln_wait_ns_ += ns;
+    }
+#endif
 
     DeliverCompletedReports();
 
@@ -4193,6 +4491,12 @@ void VulkanBackend::Present(const Surface& front) {
     fps_frames_++;
     sec_frames_++;
     auto now = std::chrono::steady_clock::now();
+    if (presents_ > 1) {
+        const double frame_ms = std::chrono::duration<double, std::milli>(now - last_present_tp_).count();
+        ln_frames_++;
+        if (frame_ms > 100.0) ln_slow_++;
+        ln_worst_ms_ = std::max(ln_worst_ms_, frame_ms);
+    }
     last_present_tp_ = now;
     stall_logged_ = false;
     uint64_t p_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - p_t0).count());
@@ -4217,9 +4521,8 @@ void VulkanBackend::Present(const Surface& front) {
         fps_t_ = now;
     }
 
-    // Periodically snapshot newly compiled shaders/pipelines (~60s). On Switch this only copies the data on the render
-    // thread and hands it to a background writer; no SD card I/O happens here.
-    if ((presents_ - last_cache_save_present_) >= 1800 &&
+    // Periodically save newly compiled shaders/pipelines (~30s). On Switch a background thread does all of it.
+    if ((presents_ - last_cache_save_present_) >= 900 &&
         (psos_.size() != last_saved_pso_count_ || ctx_->Shaders().ModuleCount() != last_saved_spv_count_)) {
         ctx_->SaveCachesAsync();
         last_cache_save_present_ = presents_;
@@ -4323,6 +4626,18 @@ void VulkanBackend::Present(const Surface& front) {
                  double(sec_present_ns_) / 1e6 / fdiv, double(cpu_ns - thread_cpu_ns_) / 1e6 / fdiv,
                  double(sec_vertices_) / df, double(sec_pso_binds_) / df, double(sec_set_binds_) / df,
                  double(sec_converted_) / fdiv);
+            // counted over every frame since the last such line
+            const double lf = std::max<double>(double(ln_frames_), 1.0);
+            LOGR("vk_perf_hitch: %llu frames worst=%.0fms over100=%llu preswait=%.1fms/f | own target/f: copied=%.1f "
+                 "inplace=%.1f unused=%.1f | pipelines: sync=%llu (%.0fms) async=%llu pending=%zu latedraws=%llu",
+                 static_cast<unsigned long long>(ln_frames_), ln_worst_ms_, static_cast<unsigned long long>(ln_slow_),
+                 double(ln_wait_ns_) / 1e6 / lf, double(ln_fb_copy_) / lf, double(ln_fb_inplace_) / lf,
+                 double(ln_fb_unused_) / lf, static_cast<unsigned long long>(ln_sync_pso_), double(ln_sync_pso_ns_) / 1e6,
+                 static_cast<unsigned long long>(ln_async_pso_), pso_pending_.size(),
+                 static_cast<unsigned long long>(ln_late_draws_));
+            ln_frames_ = ln_slow_ = ln_wait_ns_ = ln_fb_copy_ = ln_fb_inplace_ = ln_fb_unused_ = 0;
+            ln_sync_pso_ = ln_sync_pso_ns_ = ln_async_pso_ = ln_late_draws_ = 0;
+            ln_worst_ms_ = 0.0;
         }
 #if defined(__SWITCH__)
         thread_cpu_ns_ = port::ThreadCpuNs();

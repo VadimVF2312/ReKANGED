@@ -53,6 +53,11 @@ A full disc dump or a trimmed xiso both work, since only the `default.xbe` insid
 6. Your build will be in "`out\build\release\`"
 (To Convert it to a working exe. Use `release.bat`)
 
+## Nintendo Switch (NRO)
+
+This repository also contains a Nintendo Switch homebrew port (Atmosphère / hbmenu).  
+- Installation, settings, and NRO build instructions: [`port/switch/README.md`](port/switch/README.md)
+
 ## Installing Optional Content
 **PC Content**
 1. Provide your own copy of the LTI Gray Matter True Crime PC Port

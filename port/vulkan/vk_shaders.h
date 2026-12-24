@@ -50,12 +50,19 @@ public:
     VkShaderModule GetOrCompile(uint64_t key, bool is_fragment, const std::string& glsl);
     VkShaderModule GetOrCompile(uint64_t key, bool is_fragment, const std::function<std::string()>& build_glsl);
 
-    size_t ModuleCount() const { return modules_.size(); }
+    // True when the shader needs no compiling: made already, in the cache file, or known not to compile (out is null).
+    bool Find(uint64_t key, bool is_fragment, VkShaderModule& out);
+
+    size_t ModuleCount() const {
+        std::lock_guard<std::mutex> lk(lock_);
+        return modules_.size();
+    }
     size_t CompileMisses() const { return misses_; }
     size_t DiskHits() const { return disk_hits_; }
 
 private:
     void LoadFromDisk();
+    VkShaderModule MakeModuleLocked(uint64_t full_key, const std::vector<uint32_t>& spv);
     void SerializeLocked(std::vector<uint8_t>& out) const;
 
     VkDevice device_ = VK_NULL_HANDLE;
@@ -66,7 +73,7 @@ private:
     uint64_t version_ = 0;
     size_t misses_ = 0;
     size_t disk_hits_ = 0;
-    std::mutex lock_;
+    mutable std::mutex lock_;
 };
 
 }  // namespace vk_sh

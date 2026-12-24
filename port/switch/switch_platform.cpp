@@ -238,6 +238,11 @@ void ThreadStarted() {
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, __builtin_ctz(mask), mask);
 }
 
+void BackgroundThread() {
+    ThreadStarted();
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x35);
+}
+
 void TakeCore(int core) {
     Handle self = threadGetCurHandle();
     if (core >= 0 && core <= 2 && g_core_owner[core].load() == self) return;

@@ -116,6 +116,12 @@ bool Apply(Settings& s, const std::string& key, const std::string& raw, int line
         ok = ParseBool(value, s.wide_screen);
     } else if (key == "rumble") {
         ok = ParseBool(value, g_rumble);
+    } else if (key == "async_shaders") {
+        ok = ParseBool(value, AndroidSettings().async_shaders);
+    } else if (key == "feedback_copies") {
+        ok = ParseBool(value, AndroidSettings().feedback_copies);
+    } else if (key == "gpu_sync") {
+        ok = ParseBool(value, AndroidSettings().gpu_sync);
     } else if (key == "fps_cap") {
         uint32_t v = 0;
         ok = ParseU32(value, v) && (v == 0 || (v >= 20 && v <= 60));
@@ -261,6 +267,8 @@ void Save() {
 
 void LogSettings() {
     const Settings& s = Get();
+    LOGR("settings: async_shaders=%d feedback_copies=%d gpu_sync=%d", int(AndroidSettings().async_shaders),
+         int(AndroidSettings().feedback_copies), int(AndroidSettings().gpu_sync));
     LOGR("settings: output=%ux%u render_scale=%.2f aniso=%u wide_screen=%d fps_cap=%u skid_volume=%u rumble=%d",
          s.width, s.height, AndroidSettings().render_scale, s.aniso, int(s.wide_screen), s.fps_cap, s.skid_volume,
          int(g_rumble));
@@ -343,6 +351,8 @@ AndroidExtras& AndroidSettings() {
         e.half_aux_rt = false;
         e.thermal_drs = false;
         e.low_vram_tex = false;
+        e.async_shaders = true;
+        e.feedback_copies = false;
         return e;
     }();
     return extras;

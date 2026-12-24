@@ -21,6 +21,17 @@ fps_cap = 30
 # Anisotropic filtering: 0 = as the game asks, 2/4/8/16 = force this level.
 aniso = 0
 
+# Compile new shaders in the background. An object seen for the very first time may appear a moment late;
+# false draws it at once and stops the game while its shader compiles.
+async_shaders = true
+
+# Effects that read the picture they draw into: false reads it directly, true copies the whole screen for each one
+# (much slower). Try true if such an effect looks wrong.
+feedback_copies = false
+
+# Wait for the GPU on every frame. Much slower; only for finding out where a picture fault comes from.
+gpu_sync = false
+
 # Controller vibration.
 rumble = true
 

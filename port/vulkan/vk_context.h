@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef __SWITCH__
@@ -64,6 +65,13 @@ public:
 
     void SaveCaches();
     void SaveCachesAsync();
+#ifdef __SWITCH__
+    // Pipelines the title has used, as fixed size records in cache/pipelines.list: made again before the game starts.
+    std::vector<uint8_t> PipelineRecords(uint32_t record_size);
+    void AddPipelineRecord(const void* record, uint32_t record_size);
+    // time EndPublishSlot spent waiting for the GPU and for a free swapchain image, since the last call
+    uint64_t TakePresentWaitNs() { return std::exchange(present_wait_ns_, 0); }
+#endif
 
     uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0) const;
 
@@ -187,8 +195,8 @@ private:
     std::atomic<bool> save_in_flight_{false};
 
 #ifdef __SWITCH__
-    // The Switch context snapshots caches on the render thread and a low-priority writer thread stores them, so SD
-    // card latency never blocks presentation.
+    // A low-priority thread takes the cache snapshots and stores them, so neither SD card latency nor the copy of a
+    // few megabytes blocks presentation.
     struct CacheSaveJob {
         std::vector<uint8_t> shader_bytes;
         uint64_t shader_version = 0;
@@ -202,8 +210,30 @@ private:
 
     std::mutex cache_save_mutex_;
     std::condition_variable cache_save_cv_;
-    CacheSaveJob pending_cache_job_{};
+    bool cache_save_requested_ = false;
     bool cache_writer_stop_ = false;
+
+    bool SavePipelineList();
+    std::mutex pso_list_mutex_;
+    std::vector<uint8_t> pso_list_;
+    uint32_t pso_record_size_ = 0;
+    bool pso_list_dirty_ = false;
+
+    // The GPU draws one frame while the next one is recorded: each present has its own commands, fence and semaphore.
+    static constexpr int kPresents = 3;
+    static constexpr int kMaxSwapImages = 8;
+    struct PresentSlot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkSemaphore image_available = VK_NULL_HANDLE;
+        bool submitted = false;
+    };
+    void WaitPresent(PresentSlot& p);
+    PresentSlot presents_[kPresents]{};
+    VkSemaphore render_done_[kMaxSwapImages]{};  // by swapchain image: free again once that image is acquired
+    int mailbox_present_[kMailboxSlots] = {-1, -1, -1, -1};  // the present that last read each mailbox image
+    int next_present_ = 0;
+    uint64_t present_wait_ns_ = 0;
 #endif
 };
 

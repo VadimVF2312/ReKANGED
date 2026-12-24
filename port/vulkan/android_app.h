@@ -55,6 +55,9 @@ struct AndroidExtras {
     float subtitle_scale = 1.0f;       // HD subtitle font multiplier
     bool mods_enabled = true;          // Override disc files from <ExeDir>/mods/
     bool capture_subtitles = false;    // Log unlocalized strings to mods/ptbr/captured_keys.tsv
+    bool async_shaders = false;        // Compile new pipelines on a background thread; their draws are left out until ready
+    bool feedback_copies = true;       // Copy a target sampled by its own draw; false reads it in place behind a barrier
+    bool gpu_sync = false;             // Wait for the GPU to go idle in every present (slow, for finding faults)
     std::string game_uri;
     std::string game_display_name;
 };

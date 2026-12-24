@@ -2,9 +2,9 @@
 //
 // The Android context is built around SDL's window, an ImGui pass and a multi-slot mailbox composited by the main
 // thread. The Switch front end has none of those: the game's render thread publishes a finished guest frame into a
-// mailbox image (vk_backend.cpp) and then calls EndPublishSlot on the same thread, which here waits for the copy,
-// blits the image over the swapchain image and presents. Correctness first: one frame in flight, no ImGui, no
-// upscaler shaders; the blit already scales the guest frame to the panel.
+// mailbox image (vk_backend.cpp) and then calls EndPublishSlot on the same thread, which blits the image over the
+// swapchain image and presents without waiting for the GPU. No ImGui, no upscaler shaders; the blit already scales the
+// guest frame to the panel.
 #include "vk_context.h"
 
 #include <switch.h>
@@ -17,6 +17,7 @@
 #include <cstring>
 #include <thread>
 
+#include "android_app.h"
 #include "core/log.h"
 #include "switch_platform.h"
 
@@ -26,11 +27,6 @@ namespace {
 Context* g_active = nullptr;
 
 constexpr VkFormat kMailboxFormat = VK_FORMAT_R8G8B8A8_UNORM;
-
-// One present at a time and vkDeviceWaitIdle before each acquire, so two reusable binary semaphores suffice: the
-// swapped-out image's release fence arrives through g_image_available, the blit announces itself with g_render_done.
-VkSemaphore g_render_done = VK_NULL_HANDLE;
-VkSemaphore g_image_available = VK_NULL_HANDLE;
 
 VkImageMemoryBarrier ColorBarrier(VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access,
                                   VkAccessFlags dst_access) {
@@ -233,16 +229,19 @@ int Context::BeginPublishSlot(uint32_t width, uint32_t height, MailboxFrame*& ou
     if (device_ == VK_NULL_HANDLE || !width || !height) return -1;
     std::lock_guard<std::mutex> lock(mailbox_mutex_);
 
-    int chosen = -1;
-    for (int i = 0; i < kMailboxSlots; ++i) {
-        if (i == latest_slot_) continue;  // it may still be on screen
-        chosen = i;
-        break;
+    // in turn, so an image is written again only after the presents of the frames between
+    const int chosen = (latest_slot_ + 1) % kMailboxSlots;
+    if (int p = mailbox_present_[chosen]; p >= 0) {
+        WaitPresent(presents_[p]);
+        mailbox_present_[chosen] = -1;
     }
-    if (chosen < 0) chosen = (latest_slot_ + 1) % kMailboxSlots;
 
     MailboxFrame& m = mailbox_[size_t(chosen)];
     if (m.image == VK_NULL_HANDLE || m.width != width || m.height != height) {
+        if (m.image != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+            vkDeviceWaitIdle(device_);
+        }
         DestroyMailboxImage(device_, m);
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -292,6 +291,15 @@ int Context::BeginPublishSlot(uint32_t width, uint32_t height, MailboxFrame*& ou
     return chosen;
 }
 
+void Context::WaitPresent(PresentSlot& p) {
+    if (!p.submitted) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    vkWaitForFences(device_, 1, &p.fence, VK_TRUE, UINT64_MAX);
+    p.submitted = false;
+    present_wait_ns_ += uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+
 void Context::EndPublishSlot(int slot, bool, uint64_t generation) {
     if (slot < 0 || slot >= kMailboxSlots || device_ == VK_NULL_HANDLE || queue_ == VK_NULL_HANDLE) return;
     MailboxFrame* mb = nullptr;
@@ -305,31 +313,42 @@ void Context::EndPublishSlot(int slot, bool, uint64_t generation) {
     if (!mb->image || !swapchain_) return;
 
     std::lock_guard<std::mutex> queue_lock(queue_mutex_);
-    // The backend submitted the copy into the mailbox image just before this call; idle also means the previous
-    // present has completed, so the swapchain image can be acquired without extra semaphores.
-    vkDeviceWaitIdle(device_);
+    if (app::AndroidSettings().gpu_sync) vkDeviceWaitIdle(device_);
+    PresentSlot& ps = presents_[next_present_];
+    WaitPresent(ps);  // its commands and its semaphore are free again
     if (needs_recreate_ && !RecreateSwapchain()) return;
 
     uint32_t image_index = 0;
-    VkResult rc = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, g_image_available, VK_NULL_HANDLE, &image_index);
+    const auto acquire_t0 = std::chrono::steady_clock::now();
+    VkResult rc = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, ps.image_available, VK_NULL_HANDLE, &image_index);
     if (rc == VK_ERROR_OUT_OF_DATE_KHR) {
         if (!RecreateSwapchain()) return;
-        rc = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, g_image_available, VK_NULL_HANDLE, &image_index);
+        rc = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, ps.image_available, VK_NULL_HANDLE, &image_index);
     }
+    present_wait_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - acquire_t0).count());
     // SUBOPTIMAL still hands over a usable image (and, unlike OUT_OF_DATE, has already signalled
-    // g_image_available), so the frame is shown and the swapchain is rebuilt after the present.
+    // image_available), so the frame is shown and the swapchain is rebuilt after the present.
     if (rc == VK_SUBOPTIMAL_KHR) needs_recreate_ = true;
     if (rc != VK_SUCCESS && rc != VK_SUBOPTIMAL_KHR) {
         LOG_FIRST(4, "vk: vkAcquireNextImageKHR failed: %d", int(rc));
         return;
     }
 
-    VkCommandBuffer cmd = frames_[0].cmd;
+    VkCommandBuffer cmd = ps.cmd;
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
+
+    // The backend submitted the copy into the mailbox image just before this call and left it in
+    // SHADER_READ_ONLY_OPTIMAL: the blit waits for it here, on the GPU.
+    VkImageMemoryBarrier to_src =
+        ColorBarrier(mb->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &to_src);
 
     VkImageMemoryBarrier to_dst =
         ColorBarrier(images_[image_index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
@@ -342,8 +361,7 @@ void Context::EndPublishSlot(int slot, bool, uint64_t generation) {
     blit.srcOffsets[1] = {int32_t(mb->width), int32_t(mb->height), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[1] = {int32_t(extent_.width), int32_t(extent_.height), 1};
-    // vk_backend leaves the published image in SHADER_READ_ONLY_OPTIMAL after its copy.
-    vkCmdBlitImage(cmd, mb->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, images_[image_index],
+    vkCmdBlitImage(cmd, mb->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[image_index],
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
 
     VkImageMemoryBarrier to_present =
@@ -353,27 +371,32 @@ void Context::EndPublishSlot(int slot, bool, uint64_t generation) {
                          nullptr, 1, &to_present);
     vkEndCommandBuffer(cmd);
 
+    VkSemaphore render_done = render_done_[image_index % kMaxSwapImages];
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     // The acquire fence of the image just dequeued from NWindow gates the blit; the compositor is told the frame is
-    // ready through g_render_done. ALL_COMMANDS also covers the layout barrier that starts from TOP_OF_PIPE, so the
+    // ready through render_done. ALL_COMMANDS also covers the layout barrier that starts from TOP_OF_PIPE, so the
     // swapchain image is not transitioned before the compositor has released it.
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &g_image_available;
+    si.pWaitSemaphores = &ps.image_available;
     si.pWaitDstStageMask = &wait_stage;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &g_render_done;
-    if (vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) {
+    si.pSignalSemaphores = &render_done;
+    vkResetFences(device_, 1, &ps.fence);
+    if (vkQueueSubmit(queue_, 1, &si, ps.fence) != VK_SUCCESS) {
         LOGE("vk: present submit failed");
         return;
     }
+    ps.submitted = true;
+    mailbox_present_[slot] = next_present_;
+    next_present_ = (next_present_ + 1) % kPresents;
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &g_render_done;
+    pi.pWaitSemaphores = &render_done;
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &image_index;
@@ -433,7 +456,7 @@ bool Context::CreateSwapchain() {
     logical_w_ = extent.width;
     logical_h_ = extent.height;
 
-    uint32_t image_count = std::max(caps.minImageCount, 2u);
+    uint32_t image_count = std::max(caps.minImageCount, 3u);
     if (caps.maxImageCount) image_count = std::min(image_count, caps.maxImageCount);
 
     VkSwapchainCreateInfoKHR ci{};
@@ -483,26 +506,32 @@ bool Context::CreateFrameSync() {
     ai.commandPool = cmd_pool_;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(device_, &ai, &frames_[0].cmd) != VK_SUCCESS) return false;
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    if (vkCreateFence(device_, &fci, nullptr, &frames_[0].in_flight) != VK_SUCCESS) return false;
     VkSemaphoreCreateInfo sci{};
     sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    if (vkCreateSemaphore(device_, &sci, nullptr, &g_render_done) != VK_SUCCESS) return false;
-    return vkCreateSemaphore(device_, &sci, nullptr, &g_image_available) == VK_SUCCESS;
+    for (PresentSlot& p : presents_) {
+        if (vkAllocateCommandBuffers(device_, &ai, &p.cmd) != VK_SUCCESS) return false;
+        if (vkCreateFence(device_, &fci, nullptr, &p.fence) != VK_SUCCESS) return false;
+        if (vkCreateSemaphore(device_, &sci, nullptr, &p.image_available) != VK_SUCCESS) return false;
+    }
+    for (VkSemaphore& s : render_done_) {
+        if (vkCreateSemaphore(device_, &sci, nullptr, &s) != VK_SUCCESS) return false;
+    }
+    return true;
 }
 
 void Context::DestroyFrameSync() {
-    if (g_image_available) vkDestroySemaphore(device_, g_image_available, nullptr);
-    g_image_available = VK_NULL_HANDLE;
-    if (g_render_done) vkDestroySemaphore(device_, g_render_done, nullptr);
-    g_render_done = VK_NULL_HANDLE;
-    for (Frame& f : frames_) {
-        if (f.in_flight) vkDestroyFence(device_, f.in_flight, nullptr);
-        f.in_flight = VK_NULL_HANDLE;
+    for (VkSemaphore& s : render_done_) {
+        if (s) vkDestroySemaphore(device_, s, nullptr);
+        s = VK_NULL_HANDLE;
     }
+    for (PresentSlot& p : presents_) {
+        if (p.image_available) vkDestroySemaphore(device_, p.image_available, nullptr);
+        if (p.fence) vkDestroyFence(device_, p.fence, nullptr);
+        p = PresentSlot{};
+    }
+    for (int& p : mailbox_present_) p = -1;
     if (cmd_pool_) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
     cmd_pool_ = VK_NULL_HANDLE;
 }
@@ -551,23 +580,26 @@ uint64_t SteadyMs() {
 
 }  // namespace
 
-// Runs off the render thread: all Vulkan state was copied on the render thread before the job was queued, so this
-// loop only touches SD files. Priority is lowered so shader/pipeline writes never compete with the game's threads.
+// Runs off the render thread at a low priority, so neither the snapshots nor the writes compete with the game's threads.
 void Context::CacheWriterLoop() {
-    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x35);
+    port::BackgroundThread();
     for (;;) {
-        CacheSaveJob job;
         {
             std::unique_lock<std::mutex> lk(cache_save_mutex_);
-            cache_save_cv_.wait(lk, [this] {
-                return cache_writer_stop_ || pending_cache_job_.has_shader || pending_cache_job_.has_pipeline;
-            });
-            if (!pending_cache_job_.has_shader && !pending_cache_job_.has_pipeline) {
-                if (cache_writer_stop_) break;
-                continue;
-            }
-            job = std::move(pending_cache_job_);
-            pending_cache_job_ = CacheSaveJob{};
+            cache_save_cv_.wait(lk, [this] { return cache_writer_stop_ || cache_save_requested_; });
+            if (cache_writer_stop_) break;
+            cache_save_requested_ = false;
+        }
+        CacheSaveJob job;
+        job.has_shader = shader_cache_.SaveSnapshot(job.shader_bytes, job.shader_version, job.shader_count);
+        size_t size = 0;
+        if (pipeline_cache_ != VK_NULL_HANDLE &&
+            vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) == VK_SUCCESS && size) {
+            size += 256u << 10;  // the cache may grow before the second call
+            job.pipeline_bytes.resize(size);
+            job.has_pipeline =
+                vkGetPipelineCacheData(device_, pipeline_cache_, &size, job.pipeline_bytes.data()) == VK_SUCCESS && size;
+            job.pipeline_bytes.resize(job.has_pipeline ? size : 0);
         }
         const uint64_t t0 = SteadyMs();
         if (job.has_shader) {
@@ -589,6 +621,7 @@ void Context::CacheWriterLoop() {
                 LOGW("vk: failed to save %s in background", path.string().c_str());
             }
         }
+        SavePipelineList();
     }
 }
 
@@ -601,12 +634,13 @@ void Context::StopCacheWriter() {
     if (save_thread_.joinable()) save_thread_.join();
     std::lock_guard<std::mutex> lk(cache_save_mutex_);
     cache_writer_stop_ = false;
-    pending_cache_job_ = CacheSaveJob{};
+    cache_save_requested_ = false;
 }
 
 void Context::SaveCaches() {
     if (device_ == VK_NULL_HANDLE) return;
     shader_cache_.FlushToDisk();
+    SavePipelineList();
     if (pipeline_cache_ == VK_NULL_HANDLE || cache_dir_.empty()) return;
     size_t size = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return;
@@ -622,45 +656,66 @@ void Context::SaveCaches() {
 
 void Context::SaveCachesAsync() {
     if (device_ == VK_NULL_HANDLE || cache_dir_.empty()) return;
-    CacheSaveJob job;
-    std::vector<uint8_t> shader_bytes;
-    uint64_t shader_version = 0;
-    size_t shader_count = 0;
-    if (shader_cache_.SaveSnapshot(shader_bytes, shader_version, shader_count)) {
-        job.shader_bytes = std::move(shader_bytes);
-        job.shader_version = shader_version;
-        job.shader_count = shader_count;
-        job.has_shader = true;
-    }
-    if (pipeline_cache_ != VK_NULL_HANDLE) {
-        size_t size = 0;
-        if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) == VK_SUCCESS && size) {
-            job.pipeline_bytes.resize(size);
-            if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, job.pipeline_bytes.data()) == VK_SUCCESS &&
-                size) {
-                job.pipeline_bytes.resize(size);
-                job.has_pipeline = true;
-            } else {
-                job.pipeline_bytes.clear();
-            }
-        }
-    }
-    if (!job.has_shader && !job.has_pipeline) return;
-    const size_t shader_bytes_size = job.shader_bytes.size();
-    const size_t pipeline_bytes_size = job.pipeline_bytes.size();
     {
         std::lock_guard<std::mutex> lk(cache_save_mutex_);
-        // A newer snapshot supersedes one that has not started writing yet (its shader image contains every compiled
-        // shader, because MarkSaved only clears dirty_ for the exact snapshot version).
-        pending_cache_job_ = std::move(job);
+        cache_save_requested_ = true;
         if (!save_thread_.joinable()) {
             cache_writer_stop_ = false;
             save_thread_ = std::thread([this] { CacheWriterLoop(); });
         }
     }
     cache_save_cv_.notify_one();
-    LOGR("vk: cache snapshot queued for background save (shaders=%zu bytes, pipeline=%zu bytes)", shader_bytes_size,
-         pipeline_bytes_size);
+}
+
+namespace {
+constexpr uint32_t kPsoListMagic = 0x4C4F5350u;  // "PSOL"
+constexpr uint32_t kPsoListVersion = 1;
+constexpr size_t kMaxPsoRecords = 4096;
+}  // namespace
+
+std::vector<uint8_t> Context::PipelineRecords(uint32_t record_size) {
+    std::lock_guard<std::mutex> lk(pso_list_mutex_);
+    pso_record_size_ = record_size;
+    pso_list_.clear();
+    pso_list_dirty_ = false;
+    if (FILE* f = std::fopen((cache_dir_ / "pipelines.list").string().c_str(), "rb")) {
+        uint32_t hdr[4] = {};
+        if (std::fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == kPsoListMagic && hdr[1] == kPsoListVersion &&
+            hdr[2] == record_size && hdr[3] <= kMaxPsoRecords) {
+            pso_list_.resize(size_t(hdr[3]) * record_size);
+            if (!pso_list_.empty() && std::fread(pso_list_.data(), pso_list_.size(), 1, f) != 1) pso_list_.clear();
+        }
+        std::fclose(f);
+    }
+    return pso_list_;
+}
+
+void Context::AddPipelineRecord(const void* record, uint32_t record_size) {
+    std::lock_guard<std::mutex> lk(pso_list_mutex_);
+    if (record_size != pso_record_size_ || pso_list_.size() >= kMaxPsoRecords * record_size) return;
+    const uint8_t* p = static_cast<const uint8_t*>(record);
+    pso_list_.insert(pso_list_.end(), p, p + record_size);
+    pso_list_dirty_ = true;
+}
+
+bool Context::SavePipelineList() {
+    std::vector<uint8_t> file;
+    {
+        std::lock_guard<std::mutex> lk(pso_list_mutex_);
+        if (!pso_list_dirty_ || !pso_record_size_) return true;
+        const uint32_t hdr[4] = {kPsoListMagic, kPsoListVersion, pso_record_size_,
+                                 uint32_t(pso_list_.size() / pso_record_size_)};
+        file.resize(sizeof(hdr) + pso_list_.size());
+        std::memcpy(file.data(), hdr, sizeof(hdr));
+        std::memcpy(file.data() + sizeof(hdr), pso_list_.data(), pso_list_.size());
+        pso_list_dirty_ = false;
+    }
+    const std::filesystem::path path = cache_dir_ / "pipelines.list";
+    if (vk_sh::WriteFileAtomic(path, file.data(), file.size())) return true;
+    LOGW("vk: failed to save %s", path.string().c_str());
+    std::lock_guard<std::mutex> lk(pso_list_mutex_);
+    pso_list_dirty_ = true;
+    return false;
 }
 
 uint32_t Context::FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required,
