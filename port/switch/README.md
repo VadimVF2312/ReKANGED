@@ -39,8 +39,36 @@ AArch64 при сборке, графика идёт через Vulkan (Mesa NVK
 
 ## Сборка
 
-Нужны devkitPro (devkitA64, libnx, `switch-zlib`, `switch-zstd`, `switch-expat`), CMake, Ninja, а также Zydis и toml++
-для рекомпилятора.
+### Одной командой
+
+`build_nro.bat` в корне репозитория проверяет инструменты и `default.xbe`, собирает рекомпилятор, генерирует код игры,
+собирает NRO и раскладывает его в `release/nro` так, как он должен лежать на SD-карте.
+
+Заранее нужны:
+
+- [devkitPro](https://devkitpro.org/wiki/Getting_Started) с поддержкой Switch. Недостающие пакеты поставит
+  `build_nro.bat --install-deps`.
+- Готовые библиотеки для Switch, в репозитории их нет: `third_party/nvk` (`lib/libvulkan.a` и `include`, mesa-switch NVK)
+  и `third_party/glslang` (`lib/libglslang.a`, `lib/libglslang-default-resource-limits.a` и `include`, glslang 15.4).
+  Другие папки задаются через `--nvk` и `--glslang`.
+- Интернет при первой сборке: CMake скачает Zydis и toml++.
+- Свой `default.xbe` в `assets/` либо образ диска.
+
+| Команда | Что делает |
+|---|---|
+| `build_nro.bat` | собирает из `assets/default.xbe` |
+| `build_nro.bat --iso game.iso` | сначала достаёт `default.xbe` из образа (можно перетащить `.iso` на файл) |
+| `build_nro.bat --check` | только проверяет, всё ли готово к сборке |
+| `build_nro.bat --clean` | собирает NRO с нуля |
+| `build_nro.bat --help` | все параметры |
+
+Повторный запуск пересобирает только то, что изменилось. Издание диска определяется само. В Linux и macOS то же самое
+делает `bash scripts/build_nro.sh` (без `--iso`); там он не проверялся.
+
+### Вручную
+
+Нужны devkitPro (`switch-dev`, `switch-pkg-config`, `switch-zlib`, `switch-libzstd`, `switch-libexpat`), CMake, Ninja, Git
+и компилятор C++ для компьютера.
 
 1. Положите `default.xbe` в `assets/`.
 2. Сгенерируйте код игры в `generated/game`: обычной сборкой для Windows (`build.bat`) либо только рекомпилятором:

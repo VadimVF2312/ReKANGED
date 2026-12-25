@@ -16,6 +16,15 @@ FetchContent_Declare(zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git
 FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(zydis tomlplusplus)
 
+# toml++ 3.4.0 takes Cygwin and msys2 (devkitPro's shell) for Windows and opens files by wchar_t names, which their
+# libstdc++ does not have.
+set(TOML_PREPROCESSOR "${tomlplusplus_SOURCE_DIR}/include/toml++/impl/preprocessor.hpp")
+file(READ "${TOML_PREPROCESSOR}" TOML_TEXT)
+string(REPLACE " || defined(__CYGWIN__)" "" TOML_FIXED "${TOML_TEXT}")
+if(NOT TOML_FIXED STREQUAL TOML_TEXT)
+    file(WRITE "${TOML_PREPROCESSOR}" "${TOML_FIXED}")
+endif()
+
 file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS "${XBE_SDK_DIR}/tools/recomp/*.cpp")
 add_executable(xbe_recomp ${XBE_RECOMP_SOURCES})
 target_include_directories(xbe_recomp PRIVATE "${XBE_SDK_DIR}/runtime" "${XBE_SDK_DIR}/tools/recomp")
