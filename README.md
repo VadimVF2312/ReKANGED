@@ -56,7 +56,7 @@ A full disc dump or a trimmed xiso both work, since only the `default.xbe` insid
 ## Nintendo Switch (NRO)
 
 This repository also contains a Nintendo Switch homebrew port (Atmosphère / hbmenu).  
-- Build it from your own `default.xbe` or disc image with `build_nro.bat` (needs devkitPro and prebuilt NVK and glslang libraries)
+- Build it from your own `default.xbe` or disc image with `build_nro.bat` (needs devkitPro and prebuilt NVK and glslang libraries; the libraries and the build scripts are published in the [NRO build tool release](https://github.com/VadimVF2312/ReKANGED/releases/tag/switch-port-v0.2))
 - Installation, settings, and NRO build instructions: [`port/switch/README.md`](port/switch/README.md)
 
 ## Installing Optional Content

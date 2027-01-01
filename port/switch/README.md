@@ -48,9 +48,12 @@ AArch64 при сборке, графика идёт через Vulkan (Mesa NVK
 
 - [devkitPro](https://devkitpro.org/wiki/Getting_Started) с поддержкой Switch. Недостающие пакеты поставит
   `build_nro.bat --install-deps`.
-- Готовые библиотеки для Switch, в репозитории их нет: `third_party/nvk` (`lib/libvulkan.a` и `include`, mesa-switch NVK)
-  и `third_party/glslang` (`lib/libglslang.a`, `lib/libglslang-default-resource-limits.a` и `include`, glslang 15.4).
-  Другие папки задаются через `--nvk` и `--glslang`.
+- Готовые библиотеки для Switch, в репозитории их нет: `third_party/nvk` (`lib/libvulkan.a` и `include`, mesa-switch NVK,
+  Mesa 26.2.1) и `third_party/glslang` (`lib/libglslang.a`, `lib/libglslang-default-resource-limits.a` и `include`,
+  glslang 15.4). Они вместе со скриптами сборки лежат в релизе
+  [switch-port-v0.2](https://github.com/VadimVF2312/ReKANGED/releases/tag/switch-port-v0.2): скачайте
+  `rekanged-nro-build-tool-v0.2.zip` и скопируйте его содержимое (`build_nro.bat`, `scripts/`, `third_party/`) в корень
+  репозитория. Другие папки задаются через `--nvk` и `--glslang`.
 - Интернет при первой сборке: CMake скачает Zydis и toml++.
 - Свой `default.xbe` в `assets/` либо образ диска.
 
@@ -74,7 +77,8 @@ AArch64 при сборке, графика идёт через Vulkan (Mesa NVK
 2. Сгенерируйте код игры в `generated/game`: обычной сборкой для Windows (`build.bat`) либо только рекомпилятором:
    `cmake -S port/host-tools -B build/host -G Ninja`, `ninja -C build/host`, затем из корня репозитория
    `xbe_recomp config/game.toml --xdk sdk/xdk`.
-3. Положите в `third_party/` готовые библиотеки для Switch: `nvk/lib/libvulkan.a` и `nvk/include` (mesa-switch NVK),
+3. Положите в `third_party/` готовые библиотеки для Switch (их можно взять из релиза
+   `rekanged-nro-build-tool-v0.2.zip`, см. выше): `nvk/lib/libvulkan.a` и `nvk/include` (mesa-switch NVK),
    `glslang/lib/libglslang.a`, `libglslang-default-resource-limits.a` и `glslang/include` (glslang 15.4).
 4. В оболочке msys2 из devkitPro, из корня репозитория:
 

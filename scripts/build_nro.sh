@@ -134,7 +134,9 @@ done
 if [ ${#missing[@]} -gt 0 ]; then
     die "prebuilt Switch libraries are missing (they are not in this repository)" "${missing[@]}" "" \
         "NVK is Mesa's Vulkan driver built for the Switch (mesa-switch), glslang is version 15.4 built with devkitA64." \
-        "Put them there, or point to them with --nvk and --glslang (port/switch/README.md)."
+        "Download them from the NRO build tool release and copy its files into the repository root:" \
+        "  https://github.com/VadimVF2312/ReKANGED/releases/tag/switch-port-v0.2" \
+        "Or put them there yourself, or point to them with --nvk and --glslang (port/switch/README.md)."
 fi
 say "NVK      $(show "$NVK")"
 say "glslang  $(show "$GLSLANG")"
